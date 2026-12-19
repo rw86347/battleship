@@ -868,6 +868,31 @@ typedef struct {
     size_t body_len;
 } http_resp;
 
+
+/* True once headers and the full Content-Length body are in the buffer.
+   Chunked replies are left until the connection closes, since the end marker
+   is not checked here. */
+static int http_response_complete(const buf *in) {
+    if (!in->d || in->n < 4) return 0;
+    char *hdr_end = strstr((char *)in->d, "\r\n\r\n");
+    if (!hdr_end) return 0;
+    size_t hlen = (size_t)(hdr_end - (char *)in->d) + 4;
+    long clen = -1;
+    int chunked = 0;
+    char *hdrs = strndup((char *)in->d, hlen);
+    if (!hdrs) return 0;
+    for (char *line = hdrs; line && *line;) {
+        char *nl = strstr(line, "\r\n");
+        if (nl) *nl = 0;
+        if (!strncasecmp(line, "Transfer-Encoding:", 18) && strcasestr(line, "chunked")) chunked = 1;
+        if (!strncasecmp(line, "Content-Length:", 15)) clen = atol(line + 15);
+        line = nl ? nl + 2 : NULL;
+    }
+    free(hdrs);
+    if (chunked || clen < 0) return 0;
+    return in->n >= hlen + (size_t)clen;
+}
+
 static int http_request(const char *base, const char *method, const char *path,
                         const char *ctype, const unsigned char *body, size_t body_len,
                         double timeout_s, http_resp *resp, char err[256]) {
@@ -934,9 +959,16 @@ static int http_request(const char *base, const char *method, const char *path,
     unsigned char tmp[16384];
     for (;;) {
         ssize_t r = recv(fd, tmp, sizeof tmp, 0);
-        if (r > 0) { if (buf_add(&in, tmp, (size_t)r)) { buf_free(&in); close(fd); return SM_ERR_NOMEM; } continue; }
+        if (r > 0) {
+            if (buf_add(&in, tmp, (size_t)r)) { buf_free(&in); close(fd); return SM_ERR_NOMEM; }
+            /* Stop as soon as the body is complete. Waiting for the peer to close
+               can add seconds after the reply has already arrived. */
+            if (http_response_complete(&in)) break;
+            continue;
+        }
         if (r == 0) break;
         if (errno == EINTR) continue;
+        if (http_response_complete(&in)) break;
         snprintf(err, 256, "receive failed: %s", strerror(errno));
         buf_free(&in); close(fd);
         return SM_ERR_NETWORK;
@@ -1731,13 +1763,41 @@ static void learn(jval *s, jval *p) {
     }
 }
 
+
+typedef struct {
+    char *relay;
+    char **paths;
+    size_t n;
+} delete_job;
+
+static void *delete_worker(void *arg) {
+    delete_job *job = arg;
+    for (size_t i = 0; i < job->n; i++) {
+        char *url = malloc(strlen(job->relay) + strlen(job->paths[i]) + 1);
+        if (url) {
+            sprintf(url, "%s%s", job->relay, job->paths[i]);
+            http_resp r;
+            char err[256];
+            if (http_request(job->relay, "DELETE", url, NULL, NULL, 0, 20, &r, err) == 0) free(r.body);
+            free(url);
+        }
+        free(job->paths[i]);
+    }
+    free(job->paths);
+    free(job->relay);
+    free(job);
+    return NULL;
+}
+
 int sm_poll(sm_client *c, double wait_seconds, sm_message **out, size_t *count) {
     if (!c || !out || !count) return SM_ERR_ARG;
     *out = NULL; *count = 0;
     if (wait_seconds < 0) wait_seconds = 0;
-    pthread_mutex_lock(&c->lock);
     char **paths = NULL; size_t np = 0;
+    /* The long poll waits on the network. Do not hold the client lock then,
+       or a hit/miss reply can sit behind this wait for up to about 2 seconds. */
     int rc = relay_mailbox(c, wait_seconds, &paths, &np);
+    pthread_mutex_lock(&c->lock);
     if (rc || np == 0) {
         free(paths);
         pthread_mutex_unlock(&c->lock);
@@ -1752,7 +1812,10 @@ int sm_poll(sm_client *c, double wait_seconds, sm_message **out, size_t *count) 
     size_t nd = 0;
     for (size_t i = 0; i < np; i++) {
         const char *path = paths[i];
-        if (seen_has(seen, path)) continue;
+        if (seen_has(seen, path)) {
+            done[nd++] = strdup(path);
+            continue;
+        }
         unsigned char *blob = NULL; size_t bn = 0;
         if (relay_get_blob(c, path, &blob, &bn)) continue;   /* leave queued */
         jval *p = decrypt_blob(c, blob, bn);
@@ -1788,8 +1851,32 @@ int sm_poll(sm_client *c, double wait_seconds, sm_message **out, size_t *count) 
     }
     state_save(c, s);
     jfree(s);
-    for (size_t i = 0; i < nd; i++) { relay_delete(c, done[i]); free(done[i]); }
-    free(done);
+    /* Return the decoded messages before deleting them from the relay.
+       The delete is a separate round trip and must not hold up the caller. */
+    if (nd > 0) {
+        delete_job *job = calloc(1, sizeof *job);
+        if (job) {
+            job->relay = strdup(c->relay);
+            job->paths = done;
+            job->n = nd;
+            pthread_t th;
+            pthread_attr_t attr;
+            pthread_attr_init(&attr);
+            pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+            if (!job->relay || pthread_create(&th, &attr, delete_worker, job) != 0) {
+                for (size_t i = 0; i < nd; i++) { relay_delete(c, done[i]); free(done[i]); }
+                free(done);
+                free(job->relay);
+                free(job);
+            }
+            pthread_attr_destroy(&attr);
+        } else {
+            for (size_t i = 0; i < nd; i++) { relay_delete(c, done[i]); free(done[i]); }
+            free(done);
+        }
+    } else {
+        free(done);
+    }
     for (size_t i = 0; i < np; i++) free(paths[i]);
     free(paths);
     pthread_mutex_unlock(&c->lock);

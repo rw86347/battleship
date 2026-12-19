@@ -599,7 +599,7 @@ def main():
 
     p_auto = sub.add_parser("auto", help="Automatic opponent loop: polls, replies HIT/MISS, and fires on its turn (simple hunt)")
     p_auto.add_argument("--poll-wait", type=float, default=2.0, help="Seconds per long-poll cycle (default: 2)")
-    p_auto.add_argument("--delay", type=float, default=0.8, help="Delay before firing on CLI turn (default: 0.8)")
+    p_auto.add_argument("--delay", type=float, default=0.0, help="Delay before firing on CLI turn (default: 0)")
 
     args = ap.parse_args()
     client = OpponentClient(Path(args.dir).expanduser())

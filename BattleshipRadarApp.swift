@@ -5,6 +5,37 @@ import Vision
 import ImageIO
 import UniformTypeIdentifiers
 
+
+enum GameSound: String {
+    case rocket, cannon, explosion, splash
+}
+
+final class SoundPlayer {
+    static let shared = SoundPlayer()
+    private var players: [AVAudioPlayer] = []
+
+    func play(_ sound: GameSound, after delay: TimeInterval = 0) {
+        let start = { [weak self] in
+            guard let self else { return }
+            guard let url = Bundle.main.url(forResource: sound.rawValue, withExtension: "wav") else { return }
+            guard let player = try? AVAudioPlayer(contentsOf: url) else { return }
+            player.prepareToPlay()
+            player.play()
+            self.players.append(player)
+            self.players.removeAll { !$0.isPlaying && $0 !== player }
+        }
+        if delay <= 0 {
+            start()
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: start)
+        }
+    }
+
+    func impact(hit: Bool, after delay: TimeInterval) {
+        play(hit ? .explosion : .splash, after: delay)
+    }
+}
+
 enum Mark: String, Codable {
     case hit, miss
 }
@@ -81,11 +112,18 @@ final class GameModel: ObservableObject {
     @Published var turnID: String? = nil
     /// Cell name (e.g. "C4") of our most recent outgoing SHOT awaiting a HIT/MISS reply.
     @Published var pendingShotCell: String? = nil
+    /// Shot clicked when it was not my turn. Fired automatically when my turn arrives.
+    @Published var queuedShotCell: String? = nil
     @Published var enemyShips: [String: EnemyShipState] = [:]
     @Published var status = "My view: pick a ship on the left, then click a square to place it."
     @Published var linkStatus = "shortMessage starting…"
     @Published var contacts: [(md5: String, name: String)] = []
     @Published var opponentMD5: String? = UserDefaults.standard.string(forKey: "opponentMD5")
+    /// One-person play against the built-in CLI Opponent login. Shots stay inside the app.
+    @Published var soloPlay = false
+    /// The computer opponent's hidden fleet. Not drawn until a ship is sunk.
+    var computerShips: [PlacedShip] = []
+    static let builtInOpponentMD5 = "fdbe74c7fd0fe3e21fe4db9411055b72"
     @Published var qrStatus = ""
     @Published var ownQR: NSImage?
     @Published var showOwnQR = false
@@ -104,6 +142,8 @@ final class GameModel: ObservableObject {
         var gameStarted: Bool?
         var turnID: String?
         var pendingShotCell: String?
+        var soloPlay: Bool?
+        var computerShips: [PlacedShip]?
     }
 
     init() {
@@ -116,18 +156,21 @@ final class GameModel: ObservableObject {
             gameStarted = saved.gameStarted ?? false
             turnID = saved.turnID
             pendingShotCell = saved.pendingShotCell
+            soloPlay = saved.soloPlay ?? false
+            computerShips = saved.computerShips ?? []
         }
         selectedShip = ShipKind.allCases.first { k in !ships.contains { $0.kind == k } }
     }
 
     func save() {
-        let saved = Saved(ships: ships, myMarks: myMarks, theirMarks: theirMarks, enemyShips: enemyShips, gameStarted: gameStarted, turnID: turnID, pendingShotCell: pendingShotCell)
+        let saved = Saved(ships: ships, myMarks: myMarks, theirMarks: theirMarks, enemyShips: enemyShips, gameStarted: gameStarted, turnID: turnID, pendingShotCell: pendingShotCell, soloPlay: soloPlay, computerShips: computerShips)
         if let data = try? JSONEncoder().encode(saved) {
             try? data.write(to: saveURL, options: .atomic)
         }
     }
 
     func startLink() {
+        loadKnownEnemyShips()
         link.start { [weak self] senderID, sender, text in
             DispatchQueue.main.async {
                 self?.applyMessage(senderID: senderID, sender: sender, text: text)
@@ -185,9 +228,11 @@ final class GameModel: ObservableObject {
                 switch mode {
                 case .hit:
                     theirMarks[k] = .hit
+                    SoundPlayer.shared.play(.explosion)
                     status = "Hit at \(name) on their waters"
                 case .miss:
                     theirMarks[k] = .miss
+                    SoundPlayer.shared.play(.splash)
                     status = "Miss at \(name) on their waters"
                 case .clear:
                     theirMarks[k] = nil
@@ -205,18 +250,29 @@ final class GameModel: ObservableObject {
                 return
             }
             beginTurnIfNeeded()
-            guard isMyTurn else {
-                status = "Wait for your turn before firing."
-                return
-            }
-            if let pending = pendingShotCell {
-                status = "Waiting for result of your shot at \(pending)."
-                return
-            }
             if theirMarks[k] != nil {
                 status = "You already fired at \(name). Pick another square."
                 return
             }
+            if queuedShotCell == name {
+                status = "\(name) is already queued. It will fire on your turn."
+                return
+            }
+            guard isMyTurn, pendingShotCell == nil else {
+                queuedShotCell = name
+                if let pending = pendingShotCell {
+                    status = "Queued \(name). It will fire after the result of \(pending)."
+                } else {
+                    status = "Queued \(name). It will fire on your turn."
+                }
+                save()
+                return
+            }
+            if soloPlay {
+                resolveSoloShot(row: row, col: col, name: name)
+                return
+            }
+            SoundPlayer.shared.play(.cannon)
             let payload = GameModel.outgoingShot(gameID: gid, cell: name)
             pendingShotCell = name
             setTurn(mine: false)
@@ -234,6 +290,76 @@ final class GameModel: ObservableObject {
                     self.status = "Could not send shot at \(name): \(detail)"
                     self.save()
                 }
+            }
+        }
+    }
+
+    func isSunk(_ ship: PlacedShip) -> Bool {
+        ship.cells.allSatisfy { myMarks[key(row: $0.row, col: $0.col)] == .hit }
+    }
+
+    func sunkCell(row: Int, col: Int) -> Bool {
+        guard let ship = ship(at: row, col: col) else { return false }
+        return isSunk(ship)
+    }
+
+    /// Opponent fleet. In one-person play this is the computer fleet.
+    /// Against the local CLI opponent, read its saved fleet so a sunk ship can be drawn.
+    @Published var knownEnemyShips: [PlacedShip] = []
+
+    func enemyFleet() -> [PlacedShip] {
+        if soloPlay { return computerShips }
+        return knownEnemyShips
+    }
+
+    func loadKnownEnemyShips() {
+        guard !soloPlay else { return }
+        guard opponentMD5?.lowercased() == GameModel.builtInOpponentMD5 else { return }
+        let url = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".battleship-radar-opponent/game.json")
+        guard let data = try? Data(contentsOf: url),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let ships = obj["ships"] as? [[String: Any]] else { return }
+        var fleet: [PlacedShip] = []
+        for item in ships {
+            guard let kindName = item["kind"] as? String,
+                  let kind = ShipKind(rawValue: kindName),
+                  let row = item["row"] as? Int,
+                  let col = item["col"] as? Int else { continue }
+            let horizontal = item["horizontal"] as? Bool ?? true
+            fleet.append(PlacedShip(kind: kind, row: row, col: col, horizontal: horizontal))
+        }
+        knownEnemyShips = fleet
+        refreshEnemySidebar()
+        save()
+    }
+
+    func enemyShip(at row: Int, col: Int) -> PlacedShip? {
+        enemyFleet().first { $0.cells.contains { $0.row == row && $0.col == col } }
+    }
+
+    func enemyShipSunk(_ ship: PlacedShip) -> Bool {
+        ship.cells.allSatisfy { theirMarks[key(row: $0.row, col: $0.col)] == .hit }
+    }
+
+    func enemySunkCell(row: Int, col: Int) -> Bool {
+        guard let ship = enemyShip(at: row, col: col) else { return false }
+        return enemyShipSunk(ship)
+    }
+
+    func sunkEnemyShips() -> [PlacedShip] {
+        enemyFleet().filter { enemyShipSunk($0) }
+    }
+
+    func refreshEnemySidebar() {
+        let fleet = enemyFleet()
+        guard !fleet.isEmpty else { return }
+        for ship in fleet {
+            let hits = ship.cells.filter { theirMarks[key(row: $0.row, col: $0.col)] == .hit }.count
+            if hits == ship.kind.length {
+                enemyShips[ship.kind.rawValue] = .sunk
+            } else if hits > 0 {
+                enemyShips[ship.kind.rawValue] = .hit
             }
         }
     }
@@ -354,6 +480,9 @@ final class GameModel: ObservableObject {
             }
         }
         save()
+        if soloPlay && !isMyTurn {
+            computerFire()
+        }
     }
 
     func placeShip(row: Int, col: Int) {
@@ -534,6 +663,7 @@ final class GameModel: ObservableObject {
     }
 
     func applyMessage(senderID: String, sender: String, text: String) {
+        if soloPlay { return }
         let parsed = GameModel.parseGameMessage(text)
         let tag: String?
         switch parsed {
@@ -564,10 +694,13 @@ final class GameModel: ObservableObject {
             let name = cellName(row: cell.row, col: cell.col)
             let hit = ship(at: cell.row, col: cell.col) != nil
             myMarks[k] = hit ? .hit : .miss
+            SoundPlayer.shared.play(.cannon)
+            SoundPlayer.shared.impact(hit: hit, after: 0.35)
             // The player who received and resolved a shot gets the next turn.
             setTurn(mine: true)
             status = "\(sender) fired at \(name): \(hit ? "hit" : "miss"). Your turn."
             save()
+            fireQueuedShotIfReady()
             // Reply with HIT or MISS over shortMessage.
             let replyTo = !senderID.isEmpty ? senderID.lowercased() : (opponentMD5?.lowercased() ?? "")
             if let gid = gameID, !replyTo.isEmpty {
@@ -588,14 +721,167 @@ final class GameModel: ObservableObject {
             let k = key(row: cell.row, col: cell.col)
             let name = cellName(row: cell.row, col: cell.col)
             theirMarks[k] = hit ? .hit : .miss
+            SoundPlayer.shared.impact(hit: hit, after: 0)
             if cellText == nil || pendingShotCell?.uppercased() == name {
                 pendingShotCell = nil
             }
             status = "\(hit ? "Hit" : "Miss") at \(name) on their waters (from \(sender))"
+            loadKnownEnemyShips()
+            refreshEnemySidebar()
             save()
+            fireQueuedShotIfReady()
         default:
             return
         }
+    }
+
+    /// Use the existing CLI Opponent account for one-person play, without sending through the relay.
+    func playComputer() {
+        soloPlay = true
+        opponentMD5 = GameModel.builtInOpponentMD5
+        UserDefaults.standard.set(opponentMD5, forKey: "opponentMD5")
+        if computerShips.isEmpty { computerShips = randomFleet() }
+        myMarks = [:]
+        theirMarks = [:]
+        pendingShotCell = nil
+        enemyShips = [:]
+        if gameStarted {
+            turnID = firstShooterID
+            if isMyTurn {
+                view = .theirs
+                status = "One-person play against CLI Opponent. You shoot first."
+            } else {
+                status = "One-person play against CLI Opponent. The computer shoots first."
+                save()
+                computerFire()
+                return
+            }
+        } else {
+            status = "One-person play against CLI Opponent. Place your ships, then start the game."
+        }
+        save()
+    }
+
+    func resolveSoloShot(row: Int, col: Int, name: String) {
+        SoundPlayer.shared.play(.cannon)
+        if computerShips.isEmpty { computerShips = randomFleet() }
+        let hit = computerShips.contains { ship in ship.cells.contains { $0.row == row && $0.col == col } }
+        theirMarks[key(row: row, col: col)] = hit ? .hit : .miss
+        SoundPlayer.shared.impact(hit: hit, after: 0.45)
+        pendingShotCell = nil
+        // The defender resolves the shot and gets the next turn.
+        setTurn(mine: false)
+        status = "\(hit ? "Hit" : "Miss") at \(name) on their waters."
+        refreshEnemySidebar()
+        save()
+        computerFire()
+    }
+
+    func computerFire() {
+        guard soloPlay, gameStarted, !isMyTurn else { return }
+        guard let target = computerTarget() else { return }
+        let hit = ship(at: target.row, col: target.col) != nil
+        let name = cellName(row: target.row, col: target.col)
+        myMarks[key(row: target.row, col: target.col)] = hit ? .hit : .miss
+        SoundPlayer.shared.play(.cannon)
+        SoundPlayer.shared.impact(hit: hit, after: 0.35)
+        setTurn(mine: true)
+        status = "CLI Opponent fired at \(name): \(hit ? "hit" : "miss"). Your turn."
+        save()
+        fireQueuedShotIfReady()
+    }
+
+    /// Send a shot that was clicked while it was not my turn.
+    func fireQueuedShotIfReady() {
+        guard let queued = queuedShotCell else { return }
+        guard gameStarted, opponentMD5 != nil, isMyTurn, pendingShotCell == nil else { return }
+        guard let cell = parseCell(queued) else {
+            queuedShotCell = nil
+            return
+        }
+        let k = key(row: cell.row, col: cell.col)
+        if theirMarks[k] != nil {
+            queuedShotCell = nil
+            status = "Queued shot \(queued) was already fired. Pick another square."
+            save()
+            return
+        }
+        queuedShotCell = nil
+        if soloPlay {
+            resolveSoloShot(row: cell.row, col: cell.col, name: queued)
+            return
+        }
+        guard let opp = opponentMD5, let gid = gameID else { return }
+        SoundPlayer.shared.play(.cannon)
+        let payload = GameModel.outgoingShot(gameID: gid, cell: queued)
+        pendingShotCell = queued
+        setTurn(mine: false)
+        status = "Firing queued shot at \(queued)…"
+        save()
+        link.sendText(to: opp, text: payload) { [weak self] ok, detail in
+            guard let self else { return }
+            if ok {
+                self.status = "Fired queued shot at \(queued). Waiting for result — their turn."
+            } else {
+                if self.pendingShotCell == queued {
+                    self.pendingShotCell = nil
+                }
+                self.queuedShotCell = queued
+                self.setTurn(mine: true)
+                self.status = "Could not send queued shot at \(queued): \(detail)"
+                self.save()
+            }
+        }
+    }
+
+    func computerTarget() -> (row: Int, col: Int)? {
+        var hits: [(row: Int, col: Int)] = []
+        for row in 0..<10 {
+            for col in 0..<10 {
+                if myMarks[key(row: row, col: col)] == .hit {
+                    hits.append((row, col))
+                }
+            }
+        }
+        for hit in hits.reversed() {
+            let neighbors = [(hit.row - 1, hit.col), (hit.row + 1, hit.col), (hit.row, hit.col - 1), (hit.row, hit.col + 1)]
+                .filter { r, c in r >= 0 && r < 10 && c >= 0 && c < 10 && myMarks[key(row: r, col: c)] == nil }
+            if let pick = neighbors.randomElement() { return pick }
+        }
+        var unshot: [(row: Int, col: Int)] = []
+        for row in 0..<10 {
+            for col in 0..<10 where myMarks[key(row: row, col: col)] == nil {
+                unshot.append((row, col))
+            }
+        }
+        return unshot.randomElement()
+    }
+
+    func randomFleet() -> [PlacedShip] {
+        for _ in 0..<1000 {
+            var fleet: [PlacedShip] = []
+            var occupied = Set<String>()
+            var complete = true
+            for kind in ShipKind.allCases {
+                var placed = false
+                for _ in 0..<500 {
+                    let horizontal = Bool.random()
+                    let row = Int.random(in: 0..<10)
+                    let col = Int.random(in: 0..<10)
+                    let candidate = PlacedShip(kind: kind, row: row, col: col, horizontal: horizontal)
+                    let cells = candidate.cells
+                    if cells.allSatisfy({ $0.row < 10 && $0.col < 10 && !occupied.contains(key(row: $0.row, col: $0.col)) }) {
+                        for c in cells { occupied.insert(key(row: c.row, col: c.col)) }
+                        fleet.append(candidate)
+                        placed = true
+                        break
+                    }
+                }
+                if !placed { complete = false; break }
+            }
+            if complete { return fleet }
+        }
+        return []
     }
 
     func cellName(row: Int, col: Int) -> String {
@@ -614,6 +900,7 @@ final class GameModel: ObservableObject {
 
     var opponentName: String? {
         guard let md5 = opponentMD5 else { return nil }
+        if soloPlay { return "CLI Opponent" }
         return contacts.first { $0.md5 == md5 }?.name ?? md5
     }
 
@@ -735,6 +1022,7 @@ final class GameModel: ObservableObject {
     }
 
     func chooseOpponent(_ md5: String) {
+        soloPlay = false
         opponentMD5 = md5
         UserDefaults.standard.set(md5, forKey: "opponentMD5")
         turnID = nil
@@ -789,6 +1077,7 @@ final class PlayerView: NSView {
 
 struct RadarBoard: View {
     @ObservedObject var model: GameModel
+    let board: BoardSide
     let videoURL: URL
     let hitSprite: AnimatedSprite?
     let missSprite: AnimatedSprite?
@@ -817,15 +1106,45 @@ struct RadarBoard: View {
                             )
                     }
                 }
+                // Sunk opponent ships sit under the fire on Their view.
+                if board == .theirs {
+                    ForEach(model.sunkEnemyShips()) { ship in
+                        placedShipView(ship, origin: origin, cell: cell)
+                    }
+                    ForEach(0..<10, id: \.self) { row in
+                        ForEach(0..<10, id: \.self) { col in
+                            markView(model.theirMarks[model.key(row: row, col: col)], cell: cell, revealShip: model.enemySunkCell(row: row, col: col))
+                                .frame(width: cell, height: cell)
+                                .position(
+                                    x: origin + (CGFloat(col) + 0.5) * cell,
+                                    y: origin + (CGFloat(row) + 0.5) * cell
+                                )
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    // Fired, but the hit or miss is not known yet.
+                    if let pending = model.pendingShotCell, let spot = model.parseCell(pending),
+                       model.theirMarks[model.key(row: spot.row, col: spot.col)] == nil {
+                        YellowTarget()
+                            .frame(width: cell * 0.78, height: cell * 0.78)
+                            .position(
+                                x: origin + (CGFloat(spot.col) + 0.5) * cell,
+                                y: origin + (CGFloat(spot.row) + 0.5) * cell
+                            )
+                            .allowsHitTesting(false)
+                    }
+                }
                 // Ships sit above the click cells so a click or drag on a ship reaches it.
-                if model.view == .mine {
+                // Ships stay under the fire. A sunk ship is shown under the fire; before that,
+                // the fire is left opaque enough that the ship under a hit is not the point.
+                if board == .mine {
                     ForEach(model.ships) { ship in
                         placedShipView(ship, origin: origin, cell: cell)
                     }
                     // Shots against me, drawn over my ships.
                     ForEach(0..<10, id: \.self) { row in
                         ForEach(0..<10, id: \.self) { col in
-                            markView(model.myMarks[model.key(row: row, col: col)], cell: cell)
+                            markView(model.myMarks[model.key(row: row, col: col)], cell: cell, revealShip: model.sunkCell(row: row, col: col))
                                 .frame(width: cell, height: cell)
                                 .position(
                                     x: origin + (CGFloat(col) + 0.5) * cell,
@@ -838,7 +1157,7 @@ struct RadarBoard: View {
             }
             .frame(width: side, height: side)
             .contentShape(Rectangle())
-            .onDrop(of: [.text], delegate: ShipDropDelegate(model: model, side: side, origin: origin, cell: cell))
+            .onDrop(of: [.text], delegate: ShipDropDelegate(model: model, board: board, side: side, origin: origin, cell: cell))
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .aspectRatio(1, contentMode: .fit)
@@ -875,12 +1194,35 @@ struct RadarBoard: View {
         }
     }
 
+    private struct YellowTarget: View {
+        var body: some View {
+            GeometryReader { geo in
+                let side = min(geo.size.width, geo.size.height)
+                ZStack {
+                    Circle()
+                        .stroke(Color.yellow, lineWidth: max(2, side * 0.08))
+                    Circle()
+                        .stroke(Color.yellow, lineWidth: max(1.5, side * 0.06))
+                        .padding(side * 0.22)
+                    Rectangle()
+                        .fill(Color.yellow)
+                        .frame(width: max(2, side * 0.06), height: side * 0.92)
+                    Rectangle()
+                        .fill(Color.yellow)
+                        .frame(width: side * 0.92, height: max(2, side * 0.06))
+                }
+                .frame(width: side, height: side)
+            }
+        }
+    }
+
     @ViewBuilder
-    private func markView(_ mark: Mark?, cell: CGFloat) -> some View {
+    private func markView(_ mark: Mark?, cell: CGFloat, revealShip: Bool = false) -> some View {
         if mark == .hit, let hitSprite {
             AnimatedSpriteView(sprite: hitSprite)
                 .frame(width: cell * 0.94, height: cell * 0.94)
                 .clipped()
+                .opacity(revealShip ? 0.55 : 1)
         } else if mark == .miss, let missSprite {
             AnimatedSpriteView(sprite: missSprite)
                 .frame(width: cell * 0.94, height: cell * 0.94)
@@ -890,17 +1232,21 @@ struct RadarBoard: View {
 
     @ViewBuilder
     private func cellView(row: Int, col: Int, cell: CGFloat) -> some View {
-        let mark = model.view == .theirs ? model.theirMarks[model.key(row: row, col: col)] : nil
         ZStack {
             Color.white.opacity(0.001)
-            markView(mark, cell: cell)
         }
         .contentShape(Rectangle())
         // On My view a click on a cell that a ship occupies rotates that ship.
         // The cell decides which ship, so the hit area is exactly the ship's cells,
         // even for a vertical ship whose rotated image keeps its horizontal layout box.
-        .onTapGesture { model.place(row: row, col: col) }
-        .modifier(ShipCellDrag(model: model, row: row, col: col, shipImages: shipImages))
+        .onTapGesture {
+                if board != model.view {
+                    model.switchView(board)
+                } else {
+                    model.place(row: row, col: col)
+                }
+            }
+        .modifier(ShipCellDrag(model: model, board: board, row: row, col: col, shipImages: shipImages))
     }
 }
 
@@ -936,12 +1282,13 @@ struct ShipDragPreview: View {
 
 struct ShipCellDrag: ViewModifier {
     @ObservedObject var model: GameModel
+    let board: BoardSide
     let row: Int
     let col: Int
     let shipImages: [ShipKind: NSImage]
 
     func body(content: Content) -> some View {
-        if model.view == .mine, !model.gameStarted, let ship = model.ship(at: row, col: col) {
+        if board == .mine, model.view == .mine, !model.gameStarted, let ship = model.ship(at: row, col: col) {
             content.onDrag {
                 // Remember which cell was grabbed so the drop keeps the grab point.
                 NSItemProvider(object: "move:\(ship.kind.rawValue):\(row - ship.row):\(col - ship.col)" as NSString)
@@ -960,12 +1307,13 @@ struct ShipCellDrag: ViewModifier {
 /// and the ship snaps to whole cells and stays on the board.
 struct ShipDropDelegate: DropDelegate {
     let model: GameModel
+    let board: BoardSide
     let side: CGFloat
     let origin: CGFloat
     let cell: CGFloat
 
     func validateDrop(info: DropInfo) -> Bool {
-        model.view == .mine && !model.gameStarted
+        board == .mine && model.view == .mine && !model.gameStarted
     }
 
     func performDrop(info: DropInfo) -> Bool {
@@ -1112,7 +1460,7 @@ struct EnemySidebar: View {
                         Text("\(kind.title) (\(kind.length))")
                             .font(.caption).bold()
                         Spacer()
-                        Text(state.rawValue)
+                        Text(state == .sunk ? "Gone" : state.rawValue)
                             .font(.caption2)
                             .foregroundStyle(state == .unknown ? .green.opacity(0.7) : (state == .hit ? .orange : .red))
                     }
@@ -1227,6 +1575,8 @@ struct ContentView: View {
                     Button("Start game") { model.startGame() }
                         .buttonStyle(GreenOutlineButton())
                 }
+                Button(model.soloPlay ? "Computer opponent" : "Play computer") { model.playComputer() }
+                    .buttonStyle(GreenOutlineButton())
                 Button("Import QR…") { model.importQR() }
                     .buttonStyle(GreenOutlineButton())
                 Button("My QR") { model.showMyQR() }
@@ -1279,25 +1629,52 @@ struct ContentView: View {
             .frame(height: 26)
             .padding(.horizontal, 12)
 
-            // Both sidebar spaces are reserved in both views, so the radar stays put when switching.
-            HStack(alignment: .top, spacing: 0) {
+            // Both sidebar spaces are reserved. The inactive board shrinks into the
+            // sidebar that the current view is not using, so both views stay visible.
+            GeometryReader { geo in
+                let sidebar: CGFloat = 180
+                let centerWidth = max(0, geo.size.width - sidebar * 2)
+                let big = min(centerWidth - 12, geo.size.height - 12)
+                let small = min(sidebar - 16, geo.size.height - 16)
+                let mineActive = model.view == .mine
                 ZStack(alignment: .topLeading) {
-                    Color.black
-                    if model.view == .mine {
-                        ShipSidebar(model: model, shipImages: shipImages)
+                    HStack(alignment: .top, spacing: 0) {
+                        ZStack(alignment: .topLeading) {
+                            Color.black
+                            if model.view == .mine {
+                                ShipSidebar(model: model, shipImages: shipImages)
+                            }
+                        }
+                        .frame(width: sidebar)
+                        Spacer(minLength: 0)
+                        ZStack(alignment: .topLeading) {
+                            Color.black
+                            if model.view == .theirs {
+                                EnemySidebar(model: model, shipImages: shipImages)
+                            }
+                        }
+                        .frame(width: sidebar)
                     }
+                    // Keep each radar at the large layout size and animate only its parent
+                    // transform, so the video, grid, ships and marks move and shrink together.
+                    radarParent(
+                        board: .mine,
+                        active: mineActive,
+                        big: big,
+                        small: small,
+                        x: mineActive ? sidebar + centerWidth / 2 : sidebar / 2,
+                        y: geo.size.height / 2
+                    )
+                    radarParent(
+                        board: .theirs,
+                        active: !mineActive,
+                        big: big,
+                        small: small,
+                        x: mineActive ? geo.size.width - sidebar / 2 : sidebar + centerWidth / 2,
+                        y: geo.size.height / 2
+                    )
                 }
-                .frame(width: 180)
-                RadarBoard(model: model, videoURL: videoURL, hitSprite: hitSprite, missSprite: missSprite, shipImages: shipImages)
-                    .padding(6)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                ZStack(alignment: .topLeading) {
-                    Color.black
-                    if model.view == .theirs {
-                        EnemySidebar(model: model, shipImages: shipImages)
-                    }
-                }
-                .frame(width: 180)
+                .animation(.easeInOut(duration: 0.45), value: model.view)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
@@ -1347,6 +1724,16 @@ struct ContentView: View {
     }
 
     /// Keep the window inside the visible screen (menu bar and Dock excluded).
+
+    private func radarParent(board: BoardSide, active: Bool, big: CGFloat, small: CGFloat, x: CGFloat, y: CGFloat) -> some View {
+        let scale = big > 0 ? (active ? 1 : small / big) : 1
+        return RadarBoard(model: model, board: board, videoURL: videoURL, hitSprite: hitSprite, missSprite: missSprite, shipImages: shipImages)
+            .frame(width: big, height: big)
+            .compositingGroup()
+            .scaleEffect(scale, anchor: .center)
+            .position(x: x, y: y)
+    }
+
     private func fitWindowToScreen() {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
             guard let window = NSApp.windows.first(where: { $0.isVisible && $0.contentView != nil }),
