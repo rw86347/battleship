@@ -294,6 +294,26 @@ final class GameModel: ObservableObject {
         }
     }
 
+    var myFleetSunk: Bool {
+        !ships.isEmpty && ships.allSatisfy { isSunk($0) }
+    }
+
+    var enemyFleetSunk: Bool {
+        let fleet = enemyFleet()
+        if !fleet.isEmpty {
+            return fleet.allSatisfy { enemyShipSunk($0) }
+        }
+        return theirMarks.values.filter { $0 == .hit }.count >= 17
+    }
+
+    /// Obvious end-of-game result. Nil while the game is still going.
+    var endMessage: String? {
+        guard gameStarted else { return nil }
+        if enemyFleetSunk { return "You won" }
+        if myFleetSunk { return "They won" }
+        return nil
+    }
+
     func isSunk(_ ship: PlacedShip) -> Bool {
         ship.cells.allSatisfy { myMarks[key(row: $0.row, col: $0.col)] == .hit }
     }
@@ -835,26 +855,75 @@ final class GameModel: ObservableObject {
     }
 
     func computerTarget() -> (row: Int, col: Int)? {
-        var hits: [(row: Int, col: Int)] = []
+        func inside(_ row: Int, _ col: Int) -> Bool {
+            row >= 0 && row < 10 && col >= 0 && col < 10
+        }
+        func unshot(_ row: Int, _ col: Int) -> Bool {
+            inside(row, col) && myMarks[key(row: row, col: col)] == nil
+        }
+        func isHit(_ row: Int, _ col: Int) -> Bool {
+            inside(row, col) && myMarks[key(row: row, col: col)] == .hit
+        }
+
+        // Follow a line of two or more hits until both ends are splashes or the edge.
+        var lineShots: [(row: Int, col: Int)] = []
         for row in 0..<10 {
-            for col in 0..<10 {
-                if myMarks[key(row: row, col: col)] == .hit {
-                    hits.append((row, col))
+            var col = 0
+            while col < 10 {
+                if !isHit(row, col) { col += 1; continue }
+                let start = col
+                while col < 10 && isHit(row, col) { col += 1 }
+                let end = col - 1
+                if end - start + 1 >= 2 {
+                    if unshot(row, start - 1) { lineShots.append((row, start - 1)) }
+                    if unshot(row, end + 1) { lineShots.append((row, end + 1)) }
                 }
             }
         }
-        for hit in hits.reversed() {
-            let neighbors = [(hit.row - 1, hit.col), (hit.row + 1, hit.col), (hit.row, hit.col - 1), (hit.row, hit.col + 1)]
-                .filter { r, c in r >= 0 && r < 10 && c >= 0 && c < 10 && myMarks[key(row: r, col: c)] == nil }
-            if let pick = neighbors.randomElement() { return pick }
-        }
-        var unshot: [(row: Int, col: Int)] = []
-        for row in 0..<10 {
-            for col in 0..<10 where myMarks[key(row: row, col: col)] == nil {
-                unshot.append((row, col))
+        for col in 0..<10 {
+            var row = 0
+            while row < 10 {
+                if !isHit(row, col) { row += 1; continue }
+                let start = row
+                while row < 10 && isHit(row, col) { row += 1 }
+                let end = row - 1
+                if end - start + 1 >= 2 {
+                    if unshot(start - 1, col) { lineShots.append((start - 1, col)) }
+                    if unshot(end + 1, col) { lineShots.append((end + 1, col)) }
+                }
             }
         }
-        return unshot.randomElement()
+        if let pick = lineShots.first { return pick }
+
+        // A single hit: try the four neighbors until the line is known, then the ends are splashes.
+        for row in 0..<10 {
+            for col in 0..<10 where isHit(row, col) {
+                let beside = isHit(row, col - 1) || isHit(row, col + 1) || isHit(row - 1, col) || isHit(row + 1, col)
+                if beside { continue }
+                for next in [(row, col - 1), (row, col + 1), (row - 1, col), (row + 1, col)] {
+                    if unshot(next.0, next.1) { return next }
+                }
+            }
+        }
+
+        // Corners first.
+        for corner in [(0, 0), (0, 9), (9, 0), (9, 9)] {
+            if unshot(corner.0, corner.1) { return corner }
+        }
+
+        // Then a checkerboard.
+        for row in 0..<10 {
+            for col in 0..<10 where (row + col) % 2 == 0 && unshot(row, col) {
+                return (row, col)
+            }
+        }
+
+        for row in 0..<10 {
+            for col in 0..<10 where unshot(row, col) {
+                return (row, col)
+            }
+        }
+        return nil
     }
 
     func randomFleet() -> [PlacedShip] {
@@ -1687,6 +1756,21 @@ struct ContentView: View {
             .padding(.bottom, 6)
         }
         .background(Color.black)
+        .overlay {
+            if let message = model.endMessage {
+                Text(message)
+                    .font(.system(size: 84, weight: .heavy))
+                    .foregroundStyle(message == "You won" ? Color.green : Color.red)
+                    .padding(.horizontal, 42)
+                    .padding(.vertical, 24)
+                    .background(Color.black.opacity(0.86))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 18)
+                            .stroke(message == "You won" ? Color.green : Color.red, lineWidth: 5)
+                    )
+                    .allowsHitTesting(false)
+            }
+        }
         .onAppear {
             model.startLink()
             fitWindowToScreen()
