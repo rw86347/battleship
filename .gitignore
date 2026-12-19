@@ -2,3 +2,7 @@ build/
 build-obj/
 screen*.png
 .DS_Store
+__pycache__/
+identity.json
+state.json
+contact_qr.png

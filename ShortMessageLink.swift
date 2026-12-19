@@ -114,7 +114,7 @@ final class ShortMessageLink {
         while listening {
             var messages: UnsafeMutablePointer<sm_message>?
             var count: Int = 0
-            let rc = sm_poll(handle, 25, &messages, &count)
+            let rc = sm_poll(handle, 2, &messages, &count)
             if rc != 0 {
                 let err = String(cString: sm_last_error(handle))
                 DispatchQueue.main.async { self.status = "shortMessage: \(err)" }
@@ -131,11 +131,14 @@ final class ShortMessageLink {
                 }
                 sm_messages_free(messages, count)
             }
+            // Brief yield between polls so contactQueue (sendText / addContact / contacts)
+            // can acquire the C client mutex without starving behind the next long poll.
+            Thread.sleep(forTimeInterval: 0.05)
         }
     }
 
-    // The polling thread holds the library lock during its 25 s long poll, so
-    // contact calls run on their own thread and may wait briefly for that lock.
+    // The polling thread holds the library lock during its 2 s long poll, so
+    // contact and send calls run on their own thread and wait at most ~2 s for that lock.
     private let contactQueue = DispatchQueue(label: "battleship.shortmessage.contacts")
 
     // sm_qr_png_bytes does not use the client lock, so the QR is built on its own queue.
@@ -174,6 +177,27 @@ final class ShortMessageLink {
             let message = ok ? "" : String(cString: sm_last_error(c))
             let list = ShortMessageLink.readContacts(c)
             DispatchQueue.main.async { completion(ok, message, list) }
+        }
+    }
+
+    /// Send a 1:1 text message to a known contact md5 via sm_send_text.
+    func sendText(to md5: String, text: String, completion: @escaping (Bool, String) -> Void) {
+        contactQueue.async { [weak self] in
+            guard let self, let c = self.client else {
+                DispatchQueue.main.async { completion(false, "shortMessage is not ready yet") }
+                return
+            }
+            var midOut: UnsafeMutablePointer<CChar>?
+            let rc = md5.withCString { toPtr in
+                text.withCString { textPtr in
+                    sm_send_text(c, toPtr, textPtr, &midOut)
+                }
+            }
+            let ok = rc == 0
+            let mid = midOut != nil ? String(cString: midOut!) : ""
+            if let midOut { sm_string_free(midOut) }
+            let detail = ok ? mid : String(cString: sm_last_error(c))
+            DispatchQueue.main.async { completion(ok, detail) }
         }
     }
 

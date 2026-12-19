@@ -2,6 +2,7 @@ import SwiftUI
 import AVFoundation
 import AppKit
 import Vision
+import ImageIO
 import UniformTypeIdentifiers
 
 enum Mark: String, Codable {
@@ -78,6 +79,8 @@ final class GameModel: ObservableObject {
     @Published var gameStarted = false
     /// Account id (md5) of the player whose turn it is. nil until the game and opponent are known.
     @Published var turnID: String? = nil
+    /// Cell name (e.g. "C4") of our most recent outgoing SHOT awaiting a HIT/MISS reply.
+    @Published var pendingShotCell: String? = nil
     @Published var enemyShips: [String: EnemyShipState] = [:]
     @Published var status = "My view: pick a ship on the left, then click a square to place it."
     @Published var linkStatus = "shortMessage starting…"
@@ -100,6 +103,7 @@ final class GameModel: ObservableObject {
         var enemyShips: [String: EnemyShipState]
         var gameStarted: Bool?
         var turnID: String?
+        var pendingShotCell: String?
     }
 
     init() {
@@ -111,12 +115,13 @@ final class GameModel: ObservableObject {
             enemyShips = saved.enemyShips
             gameStarted = saved.gameStarted ?? false
             turnID = saved.turnID
+            pendingShotCell = saved.pendingShotCell
         }
         selectedShip = ShipKind.allCases.first { k in !ships.contains { $0.kind == k } }
     }
 
     func save() {
-        let saved = Saved(ships: ships, myMarks: myMarks, theirMarks: theirMarks, enemyShips: enemyShips, gameStarted: gameStarted, turnID: turnID)
+        let saved = Saved(ships: ships, myMarks: myMarks, theirMarks: theirMarks, enemyShips: enemyShips, gameStarted: gameStarted, turnID: turnID, pendingShotCell: pendingShotCell)
         if let data = try? JSONEncoder().encode(saved) {
             try? data.write(to: saveURL, options: .atomic)
         }
@@ -152,7 +157,15 @@ final class GameModel: ObservableObject {
                 ? "My view: your ships. The game has started, so ships are locked."
                 : "My view: your ships. Drag a ship from the left onto the board. Click a ship to rotate it."
         } else {
-            status = "Their view: their waters. Choose Hit, Miss or Clear, then click a square."
+            if opponentMD5 == nil {
+                status = "Their view: their waters. Choose Hit, Miss or Clear, then click a square."
+            } else if !gameStarted {
+                status = "Their view: start the game on My view before firing."
+            } else if isMyTurn {
+                status = "Their view: your turn. Click a square to fire."
+            } else {
+                status = "Their view: their turn. Waiting for their shot."
+            }
         }
     }
 
@@ -167,23 +180,61 @@ final class GameModel: ObservableObject {
         case .theirs:
             let k = key(row: row, col: col)
             let name = cellName(row: row, col: col)
-            switch mode {
-            case .hit:
-                theirMarks[k] = .hit
-                status = "Hit at \(name) on their waters"
-            case .miss:
-                theirMarks[k] = .miss
-                status = "Miss at \(name) on their waters"
-            case .clear:
-                theirMarks[k] = nil
-                status = "Cleared \(name) on their waters"
+            // Keep manual Hit/Miss/Clear only when no opponent is set (local test mode).
+            guard let opp = opponentMD5 else {
+                switch mode {
+                case .hit:
+                    theirMarks[k] = .hit
+                    status = "Hit at \(name) on their waters"
+                case .miss:
+                    theirMarks[k] = .miss
+                    status = "Miss at \(name) on their waters"
+                case .clear:
+                    theirMarks[k] = nil
+                    status = "Cleared \(name) on their waters"
+                }
+                save()
+                return
             }
-            // After I fire, the opponent resolves the shot and gets the next turn.
-            if mode != .clear, turnID != nil, isMyTurn {
-                setTurn(mine: false)
-                status += ". Their turn."
+            guard gameStarted else {
+                status = "Start the game on My view before firing."
+                return
             }
+            guard let gid = gameID else {
+                status = "shortMessage is still starting; try again in a moment."
+                return
+            }
+            beginTurnIfNeeded()
+            guard isMyTurn else {
+                status = "Wait for your turn before firing."
+                return
+            }
+            if let pending = pendingShotCell {
+                status = "Waiting for result of your shot at \(pending)."
+                return
+            }
+            if theirMarks[k] != nil {
+                status = "You already fired at \(name). Pick another square."
+                return
+            }
+            let payload = GameModel.outgoingShot(gameID: gid, cell: name)
+            pendingShotCell = name
+            setTurn(mine: false)
+            status = "Firing at \(name)…"
             save()
+            link.sendText(to: opp, text: payload) { [weak self] ok, detail in
+                guard let self else { return }
+                if ok {
+                    self.status = "Fired at \(name). Waiting for result — their turn."
+                } else {
+                    if self.pendingShotCell == name {
+                        self.pendingShotCell = nil
+                    }
+                    self.setTurn(mine: true)
+                    self.status = "Could not send shot at \(name): \(detail)"
+                    self.save()
+                }
+            }
         }
     }
 
@@ -390,8 +441,8 @@ final class GameModel: ObservableObject {
     enum IncomingGameMessage: Equatable {
         /// Opponent fired at one of my squares.
         case incomingShot(game: String?, cell: String)
-        /// Result of a shot I fired.
-        case result(game: String?, hit: Bool, cell: String)
+        /// Result of a shot I fired (cell may be nil if the reply omitted it).
+        case result(game: String?, hit: Bool, cell: String?)
         case otherGame(String)
         case notAGameMessage
     }
@@ -412,11 +463,13 @@ final class GameModel: ObservableObject {
             }
             let tag = game.flatMap { isGameID($0) ? $0.lowercased() : nil }
             let kind = ((obj["type"] ?? obj["result"] ?? obj["shot"]) as? String)?.uppercased() ?? ""
-            let cell = ((obj["cell"] ?? obj["square"]) as? String)?.uppercased() ?? ""
-            guard !cell.isEmpty else { return .notAGameMessage }
-            if kind == "SHOT" || kind == "FIRE" { return .incomingShot(game: tag, cell: cell) }
+            let cell = ((obj["cell"] ?? obj["square"] ?? obj["target"]) as? String)?.uppercased() ?? ""
+            if kind == "SHOT" || kind == "FIRE" {
+                guard !cell.isEmpty else { return .notAGameMessage }
+                return .incomingShot(game: tag, cell: cell)
+            }
             guard kind == "HIT" || kind == "MISS" else { return .notAGameMessage }
-            return .result(game: tag, hit: kind == "HIT", cell: cell)
+            return .result(game: tag, hit: kind == "HIT", cell: cell.isEmpty ? nil : cell)
         }
         var parts = trimmed.uppercased().split(whereSeparator: { $0 == " " || $0 == "," }).map(String.init)
         var tag: String?
@@ -427,6 +480,14 @@ final class GameModel: ObservableObject {
                 return .otherGame(parts[0])
             }
             parts.removeFirst()
+        } else if parts.count == 2 && (isGameID(parts[0]) || parts[0] == gameTag) {
+            if isGameID(parts[0]) { tag = parts[0].lowercased() }
+            parts.removeFirst()
+        }
+        if parts.count == 1 {
+            if parts[0] == "HIT" { return .result(game: tag, hit: true, cell: nil) }
+            if parts[0] == "MISS" { return .result(game: tag, hit: false, cell: nil) }
+            return .notAGameMessage
         }
         guard parts.count == 2 else { return .notAGameMessage }
         switch parts[0] {
@@ -500,21 +561,37 @@ final class GameModel: ObservableObject {
                 return
             }
             let k = key(row: cell.row, col: cell.col)
+            let name = cellName(row: cell.row, col: cell.col)
             let hit = ship(at: cell.row, col: cell.col) != nil
             myMarks[k] = hit ? .hit : .miss
             // The player who received and resolved a shot gets the next turn.
             setTurn(mine: true)
-            status = "\(sender) fired at \(cellName(row: cell.row, col: cell.col)): \(hit ? "hit" : "miss"). Your turn."
+            status = "\(sender) fired at \(name): \(hit ? "hit" : "miss"). Your turn."
             save()
+            // Reply with HIT or MISS over shortMessage.
+            let replyTo = !senderID.isEmpty ? senderID.lowercased() : (opponentMD5?.lowercased() ?? "")
+            if let gid = gameID, !replyTo.isEmpty {
+                let replyText = GameModel.outgoingResult(gameID: gid, hit: hit, cell: name)
+                link.sendText(to: replyTo, text: replyText) { [weak self] ok, detail in
+                    guard let self, !ok else { return }
+                    self.status = "\(sender) fired at \(name): \(hit ? "hit" : "miss") (reply failed: \(detail)). Your turn."
+                }
+            }
         case .result(_, let hit, let cellText):
             // A result of my shot goes on Their view (their waters).
-            guard let cell = parseCell(cellText) else {
+            // Fall back to the remembered pending shot cell if the reply omitted the cell.
+            let resolvedText = cellText ?? pendingShotCell ?? ""
+            guard let cell = parseCell(resolvedText) else {
                 status = "Message from \(sender): \(text)"
                 return
             }
             let k = key(row: cell.row, col: cell.col)
+            let name = cellName(row: cell.row, col: cell.col)
             theirMarks[k] = hit ? .hit : .miss
-            status = "\(hit ? "Hit" : "Miss") at \(cellName(row: cell.row, col: cell.col)) on their waters (from \(sender))"
+            if cellText == nil || pendingShotCell?.uppercased() == name {
+                pendingShotCell = nil
+            }
+            status = "\(hit ? "Hit" : "Miss") at \(name) on their waters (from \(sender))"
             save()
         default:
             return
@@ -637,9 +714,10 @@ final class GameModel: ObservableObject {
             self.contacts = list
             if ok {
                 let md5 = Self.md5(inPayload: payload)
-                if let md5 { 
+                if let md5 {
                     self.opponentMD5 = md5
                     UserDefaults.standard.set(md5, forKey: "opponentMD5")
+                    self.beginTurnIfNeeded()
                 }
                 let name = list.first { $0.md5 == md5 }?.name ?? "contact"
                 self.qrStatus = "Added \(name) from the QR code."
@@ -712,8 +790,8 @@ final class PlayerView: NSView {
 struct RadarBoard: View {
     @ObservedObject var model: GameModel
     let videoURL: URL
-    let hitImage: NSImage?
-    let missImage: NSImage?
+    let hitSprite: AnimatedSprite?
+    let missSprite: AnimatedSprite?
     let shipImages: [ShipKind: NSImage]
 
     // Matches the rendered radar: 900px square, grid from 90 to 860.
@@ -799,10 +877,14 @@ struct RadarBoard: View {
 
     @ViewBuilder
     private func markView(_ mark: Mark?, cell: CGFloat) -> some View {
-        if mark == .hit, let hitImage {
-            AnimatedImage(image: hitImage).padding(cell * 0.12)
-        } else if mark == .miss, let missImage {
-            Image(nsImage: missImage).resizable().scaledToFit().padding(cell * 0.12)
+        if mark == .hit, let hitSprite {
+            AnimatedSpriteView(sprite: hitSprite)
+                .frame(width: cell * 0.94, height: cell * 0.94)
+                .clipped()
+        } else if mark == .miss, let missSprite {
+            AnimatedSpriteView(sprite: missSprite)
+                .frame(width: cell * 0.94, height: cell * 0.94)
+                .clipped()
         }
     }
 
@@ -1089,8 +1171,8 @@ struct GreenOutlineButton: ButtonStyle {
 struct ContentView: View {
     @StateObject private var model = GameModel()
     let videoURL: URL
-    let hitImage: NSImage?
-    let missImage: NSImage?
+    let hitSprite: AnimatedSprite?
+    let missSprite: AnimatedSprite?
     let shipImages: [ShipKind: NSImage]
 
     var body: some View {
@@ -1159,12 +1241,30 @@ struct ContentView: View {
                     .bold()
                 // Always laid out, only hidden on My view, so this row keeps the same height.
                 HStack(spacing: 8) {
-                    Text("Place").foregroundStyle(.green)
-                    ForEach(PlaceMode.allCases) { mode in
-                        Button(mode.rawValue) { model.mode = mode }
-                            .buttonStyle(.borderedProminent)
-                            .tint(model.mode == mode ? .green : .gray)
-                            .controlSize(.small)
+                    if model.opponentMD5 == nil {
+                        Text("Place").foregroundStyle(.green)
+                        ForEach(PlaceMode.allCases) { mode in
+                            Button(mode.rawValue) { model.mode = mode }
+                                .buttonStyle(.borderedProminent)
+                                .tint(model.mode == mode ? .green : .gray)
+                                .controlSize(.small)
+                        }
+                    } else if !model.gameStarted {
+                        Text("Start game on My view to fire")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    } else if let pending = model.pendingShotCell {
+                        Text("Waiting for result of \(pending)…")
+                            .font(.caption)
+                            .foregroundStyle(.yellow)
+                    } else if model.isMyTurn {
+                        Text("Click a square to fire")
+                            .font(.caption)
+                            .foregroundStyle(.green)
+                    } else {
+                        Text("Waiting for opponent's shot…")
+                            .font(.caption)
+                            .foregroundStyle(.gray)
                     }
                 }
                 .opacity(model.view == .theirs ? 1 : 0)
@@ -1188,7 +1288,7 @@ struct ContentView: View {
                     }
                 }
                 .frame(width: 180)
-                RadarBoard(model: model, videoURL: videoURL, hitImage: hitImage, missImage: missImage, shipImages: shipImages)
+                RadarBoard(model: model, videoURL: videoURL, hitSprite: hitSprite, missSprite: missSprite, shipImages: shipImages)
                     .padding(6)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 ZStack(alignment: .topLeading) {
@@ -1267,35 +1367,239 @@ struct ContentView: View {
 }
 
 
-/// Plays an animated image, such as the fire hit icon. SwiftUI Image shows only the first frame.
-struct AnimatedImage: NSViewRepresentable {
-    let image: NSImage
+/// Pre-decoded frames from an animated WebP/GIF/PNG (via ImageIO) so every hit/miss cell
+/// animates smoothly, crops out empty margins to fill one square, and stays strictly inside that square.
+final class AnimatedSprite {
+    let frames: [CGImage]
+    let frameDuration: TimeInterval
 
-    func makeNSView(context: Context) -> NSImageView {
-        let view = NSImageView()
-        view.image = image
-        view.imageScaling = .scaleProportionallyUpOrDown
-        view.animates = true
-        view.wantsLayer = true
-        view.layer?.backgroundColor = NSColor.clear.cgColor
-        return view
+    init(frames: [CGImage], frameDuration: TimeInterval) {
+        self.frames = frames
+        self.frameDuration = frameDuration
     }
 
-    func updateNSView(_ view: NSImageView, context: Context) {
-        if view.image !== image { view.image = image }
-        view.animates = true
+    func tintedBlue() -> AnimatedSprite {
+        let blueFrames = frames.map { AnimatedSprite.recolorBlue($0) ?? $0 }
+        return AnimatedSprite(frames: blueFrames, frameDuration: frameDuration)
+    }
+
+    init?(url: URL, cropToContent: Bool = true, tintBlue: Bool = false) {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let count = CGImageSourceGetCount(src)
+        guard count > 0 else { return nil }
+        var raw: [CGImage] = []
+        raw.reserveCapacity(count)
+        for i in 0..<count {
+            if let cg = CGImageSourceCreateImageAtIndex(src, i, nil) {
+                raw.append(cg)
+            }
+        }
+        guard !raw.isEmpty else { return nil }
+
+        let cropRect = cropToContent ? AnimatedSprite.contentCropRect(for: raw) : nil
+        var processed: [CGImage] = []
+        processed.reserveCapacity(raw.count)
+        for cg in raw {
+            let cropped = cropRect.flatMap { cg.cropping(to: $0) } ?? cg
+            if tintBlue, let blue = AnimatedSprite.recolorBlue(cropped) {
+                processed.append(blue)
+            } else {
+                processed.append(cropped)
+            }
+        }
+
+        var delay: TimeInterval = 0.04
+        if let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any] {
+            if let webp = props[kCGImagePropertyWebPDictionary] as? [CFString: Any],
+               let d = (webp[kCGImagePropertyWebPUnclampedDelayTime] ?? webp[kCGImagePropertyWebPDelayTime]) as? Double,
+               d > 0 {
+                delay = d
+            } else if let gif = props[kCGImagePropertyGIFDictionary] as? [CFString: Any],
+                      let d = (gif[kCGImagePropertyGIFUnclampedDelayTime] ?? gif[kCGImagePropertyGIFDelayTime]) as? Double,
+                      d > 0 {
+                delay = d
+            }
+        }
+        self.frames = processed
+        self.frameDuration = max(0.03, delay)
+    }
+
+    /// Computes a tight bounding box around the main visible content (0.5%-99.5% of visible pixels
+    /// across sampled frames, with a small margin) so wide letterboxed animations fill a square cell.
+    private static func contentCropRect(for frames: [CGImage]) -> CGRect? {
+        guard let first = frames.first else { return nil }
+        let w = first.width
+        let h = first.height
+        guard w > 8, h > 8 else { return nil }
+        var colCounts = [Int](repeating: 0, count: w)
+        var rowCounts = [Int](repeating: 0, count: h)
+        var total = 0
+        let step = max(1, frames.count / 24)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        var buf = [UInt8](repeating: 0, count: w * h * 4)
+
+        for idx in stride(from: 0, to: frames.count, by: step) {
+            let cg = frames[idx]
+            guard cg.width == w, cg.height == h else { continue }
+            buf.withUnsafeMutableBytes { ptr in
+                guard let ctx = CGContext(
+                    data: ptr.baseAddress,
+                    width: w,
+                    height: h,
+                    bitsPerComponent: 8,
+                    bytesPerRow: w * 4,
+                    space: colorSpace,
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                ) else { return }
+                ctx.clear(CGRect(x: 0, y: 0, width: w, height: h))
+                ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+            }
+            for y in 0..<h {
+                let rowOff = y * w * 4
+                for x in 0..<w {
+                    let off = rowOff + x * 4
+                    let a = buf[off + 3]
+                    if a > 48 && max(buf[off], max(buf[off + 1], buf[off + 2])) > 48 {
+                        colCounts[x] += 1
+                        rowCounts[y] += 1
+                        total += 1
+                    }
+                }
+            }
+        }
+        guard total > 100 else { return nil }
+        let lo = Int(Double(total) * 0.005)
+        let hi = Int(Double(total) * 0.995)
+
+        func bounds(of counts: [Int]) -> (Int, Int) {
+            var acc = 0
+            var minI = 0
+            var maxI = counts.count - 1
+            var foundMin = false
+            for i in 0..<counts.count {
+                acc += counts[i]
+                if !foundMin && acc >= lo {
+                    minI = i
+                    foundMin = true
+                }
+                if acc >= hi {
+                    maxI = i
+                    break
+                }
+            }
+            return (minI, maxI)
+        }
+
+        let (x0, x1) = bounds(of: colCounts)
+        let (y0, y1) = bounds(of: rowCounts)
+        let pad = 6
+        let rx0 = max(0, x0 - pad)
+        let ry0 = max(0, y0 - pad)
+        let rx1 = min(w - 1, x1 + pad)
+        let ry1 = min(h - 1, y1 + pad)
+        let rw = rx1 - rx0 + 1
+        let rh = ry1 - ry0 + 1
+        guard rw > 16, rh > 16 else { return nil }
+        return CGRect(x: rx0, y: ry0, width: rw, height: rh)
+    }
+
+    /// Recolors warm orange/red fire pixels into cool cyan/ocean-blue water splash pixels.
+    private static func recolorBlue(_ cg: CGImage) -> CGImage? {
+        let w = cg.width
+        let h = cg.height
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        var buf = [UInt8](repeating: 0, count: w * h * 4)
+        let ok: Bool = buf.withUnsafeMutableBytes { ptr in
+            guard let ctx = CGContext(
+                data: ptr.baseAddress,
+                width: w,
+                height: h,
+                bitsPerComponent: 8,
+                bytesPerRow: w * 4,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return false }
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
+        }
+        guard ok else { return nil }
+        let count = w * h * 4
+        var i = 0
+        while i < count {
+            let a = buf[i + 3]
+            if a > 0 {
+                let r = Double(buf[i])
+                let g = Double(buf[i + 1])
+                let b = Double(buf[i + 2])
+                let af = Double(a)
+                // Map warm fire (high R, medium G, low B) -> cool water blue/cyan (low R, bright G, strong B)
+                let newR = min(af, b * 0.45 + g * 0.22)
+                let newG = min(af, g * 0.85 + r * 0.35)
+                let newB = min(af, r * 1.05 + g * 0.35)
+                buf[i] = UInt8(max(0.0, min(255.0, newR)))
+                buf[i + 1] = UInt8(max(0.0, min(255.0, newG)))
+                buf[i + 2] = UInt8(max(0.0, min(255.0, newB)))
+            }
+            i += 4
+        }
+        return buf.withUnsafeMutableBytes { ptr -> CGImage? in
+            guard let ctx = CGContext(
+                data: ptr.baseAddress,
+                width: w,
+                height: h,
+                bitsPerComponent: 8,
+                bytesPerRow: w * 4,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return nil }
+            return ctx.makeImage()
+        }
+    }
+}
+
+struct AnimatedSpriteView: View {
+    let sprite: AnimatedSprite
+
+    var body: some View {
+        if sprite.frames.count <= 1 {
+            Image(decorative: sprite.frames[0], scale: 1.0)
+                .resizable()
+                .scaledToFit()
+        } else {
+            TimelineView(.periodic(from: .now, by: sprite.frameDuration)) { context in
+                let idx = Int(context.date.timeIntervalSinceReferenceDate / sprite.frameDuration) % sprite.frames.count
+                Image(decorative: sprite.frames[idx], scale: 1.0)
+                    .resizable()
+                    .scaledToFit()
+            }
+        }
     }
 }
 
 @main
 struct BattleshipRadarApp: App {
+    private let hitSprite: AnimatedSprite?
+    private let missSprite: AnimatedSprite?
+
+    init() {
+        let fireURL = Bundle.main.url(forResource: "fire", withExtension: "gif")
+        let hit = (fireURL ?? Bundle.main.url(forResource: "hit", withExtension: "png"))
+            .flatMap { AnimatedSprite(url: $0, cropToContent: fireURL != nil, tintBlue: false) }
+        self.hitSprite = hit
+        if fireURL != nil, let hit {
+            self.missSprite = hit.tintedBlue()
+        } else {
+            self.missSprite = Bundle.main.url(forResource: "miss", withExtension: "png")
+                .flatMap { AnimatedSprite(url: $0, cropToContent: false, tintBlue: false) }
+        }
+    }
+
     var body: some Scene {
         WindowGroup("Battleship Radar") {
             ContentView(
                 videoURL: Bundle.main.url(forResource: "battleship_radar", withExtension: "mp4")!,
-                hitImage: (Bundle.main.url(forResource: "fire", withExtension: "gif")
-                    ?? Bundle.main.url(forResource: "hit", withExtension: "png")).flatMap { NSImage(contentsOf: $0) },
-                missImage: Bundle.main.url(forResource: "miss", withExtension: "png").flatMap { NSImage(contentsOf: $0) },
+                hitSprite: hitSprite,
+                missSprite: missSprite,
                 shipImages: Dictionary(uniqueKeysWithValues: ShipKind.allCases.compactMap { kind in
                     Bundle.main.url(forResource: kind.imageName, withExtension: "png")
                         .flatMap { NSImage(contentsOf: $0) }
