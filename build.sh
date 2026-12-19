@@ -4,7 +4,7 @@ cd "$(dirname "$0")"
 APP="build/Battleship Radar.app"
 rm -rf build build-obj
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" build-obj
-cp battleship_radar.mp4 hit.png miss.png ship_*.png "$APP/Contents/Resources/"
+cp battleship_radar.mp4 hit.png miss.png fire.gif ship_*.png "$APP/Contents/Resources/"
 cp Info.plist "$APP/Contents/Info.plist"
 cc -I shortmessage/include -I shortmessage/third_party -c shortmessage/src/shortmessage.c -o build-obj/shortmessage.o
 cc -I shortmessage/include -I shortmessage/third_party -c shortmessage/third_party/qrcodegen.c -o build-obj/qrcodegen.o

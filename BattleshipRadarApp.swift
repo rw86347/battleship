@@ -134,7 +134,6 @@ final class GameModel: ObservableObject {
                 self.linkStatus = self.link.status
             }
             self.beginTurnIfNeeded()
-            self.runTestInboxIfRequested()
             if !self.link.status.hasPrefix("shortMessage ready") { return }
             if self.contacts.isEmpty && !self.contactsLoaded {
                 self.contactsLoaded = true
@@ -245,6 +244,45 @@ final class GameModel: ObservableObject {
         ships.append(rotated)
         status = "Rotated the \(kind.title) to \(rotated.horizontal ? "across" : "down")."
         save()
+    }
+
+    /// Random placement, like the A key in the Linux text game: replaces the current
+    /// placements with a legal random fleet of all five ships. Placement only; does not start the game.
+    func placeRandomFleet() {
+        guard !gameStarted else {
+            status = "The game has started, so ships are locked."
+            return
+        }
+        for _ in 0..<1000 {
+            var fleet: [PlacedShip] = []
+            var occupied = Set<String>()
+            var complete = true
+            for kind in ShipKind.allCases {
+                var placed = false
+                for _ in 0..<500 {
+                    let horizontal = Bool.random()
+                    let row = Int.random(in: 0..<10)
+                    let col = Int.random(in: 0..<10)
+                    let candidate = PlacedShip(kind: kind, row: row, col: col, horizontal: horizontal)
+                    let cells = candidate.cells
+                    if cells.allSatisfy({ $0.row < 10 && $0.col < 10 && !occupied.contains(key(row: $0.row, col: $0.col)) }) {
+                        for c in cells { occupied.insert(key(row: c.row, col: c.col)) }
+                        fleet.append(candidate)
+                        placed = true
+                        break
+                    }
+                }
+                if !placed { complete = false; break }
+            }
+            if complete {
+                ships = fleet
+                selectedShip = nil
+                status = "Ships placed at random. Drag a ship to move it, or click it to rotate it."
+                save()
+                return
+            }
+        }
+        status = "Could not place ships at random. Try again."
     }
 
     func startGame() {
@@ -625,35 +663,6 @@ final class GameModel: ObservableObject {
         beginTurnIfNeeded()
     }
 
-    // MARK: Local test inbox (never sends anything)
-    //
-    // If BATTLESHIP_TEST_INBOX names a file, each line "<sender md5>|<text>" is applied
-    // as if it had arrived, then removed from the file. Used only for testing.
-    private var testInboxBusy = false
-    func runTestInboxIfRequested() {
-        guard let path = ProcessInfo.processInfo.environment["BATTLESHIP_TEST_INBOX"], !testInboxBusy else { return }
-        if let opp = ProcessInfo.processInfo.environment["BATTLESHIP_TEST_OPPONENT"], opponentMD5 != opp.lowercased() {
-            opponentMD5 = opp.lowercased() // in memory only, not saved
-        }
-        guard let data = FileManager.default.contents(atPath: path),
-              let text = String(data: data, encoding: .utf8) else { return }
-        let lines = text.split(separator: "\n").map(String.init).filter { !$0.isEmpty }
-        guard !lines.isEmpty else { return }
-        testInboxBusy = true
-        try? "".write(toFile: path, atomically: true, encoding: .utf8)
-        for line in lines {
-            let parts = line.split(separator: "|", maxSplits: 1).map(String.init)
-            guard parts.count == 2 else { continue }
-            applyMessage(senderID: parts[0], sender: "test", text: parts[1])
-            let log = "\(parts[1]) => view=\(view.rawValue) turn=\(turnText) status=\(status)\n"
-            if let h = FileHandle(forWritingAtPath: path + ".log") {
-                h.seekToEndOfFile(); h.write(log.data(using: .utf8)!); try? h.close()
-            } else {
-                try? log.write(toFile: path + ".log", atomically: true, encoding: .utf8)
-            }
-        }
-        testInboxBusy = false
-    }
 }
 
 struct LoopingVideo: NSViewRepresentable {
@@ -791,7 +800,7 @@ struct RadarBoard: View {
     @ViewBuilder
     private func markView(_ mark: Mark?, cell: CGFloat) -> some View {
         if mark == .hit, let hitImage {
-            Image(nsImage: hitImage).resizable().scaledToFit().padding(cell * 0.12)
+            AnimatedImage(image: hitImage).padding(cell * 0.12)
         } else if mark == .miss, let missImage {
             Image(nsImage: missImage).resizable().scaledToFit().padding(cell * 0.12)
         }
@@ -977,6 +986,10 @@ struct ShipSidebar: View {
                 Button(model.horizontal ? "New ships: across" : "New ships: down") { model.rotate() }
                     .disabled(model.gameStarted)
             }
+            Button("Random") { model.placeRandomFleet() }
+                .buttonStyle(GreenOutlineButton())
+                .disabled(model.gameStarted)
+                .help("Place all five ships at random")
             Button("Remove selected") {
                 if let k = model.selectedShip { model.removeShip(k) }
             }
@@ -1253,13 +1266,35 @@ struct ContentView: View {
     }
 }
 
+
+/// Plays an animated image, such as the fire hit icon. SwiftUI Image shows only the first frame.
+struct AnimatedImage: NSViewRepresentable {
+    let image: NSImage
+
+    func makeNSView(context: Context) -> NSImageView {
+        let view = NSImageView()
+        view.image = image
+        view.imageScaling = .scaleProportionallyUpOrDown
+        view.animates = true
+        view.wantsLayer = true
+        view.layer?.backgroundColor = NSColor.clear.cgColor
+        return view
+    }
+
+    func updateNSView(_ view: NSImageView, context: Context) {
+        if view.image !== image { view.image = image }
+        view.animates = true
+    }
+}
+
 @main
 struct BattleshipRadarApp: App {
     var body: some Scene {
         WindowGroup("Battleship Radar") {
             ContentView(
                 videoURL: Bundle.main.url(forResource: "battleship_radar", withExtension: "mp4")!,
-                hitImage: Bundle.main.url(forResource: "hit", withExtension: "png").flatMap { NSImage(contentsOf: $0) },
+                hitImage: (Bundle.main.url(forResource: "fire", withExtension: "gif")
+                    ?? Bundle.main.url(forResource: "hit", withExtension: "png")).flatMap { NSImage(contentsOf: $0) },
                 missImage: Bundle.main.url(forResource: "miss", withExtension: "png").flatMap { NSImage(contentsOf: $0) },
                 shipImages: Dictionary(uniqueKeysWithValues: ShipKind.allCases.compactMap { kind in
                     Bundle.main.url(forResource: kind.imageName, withExtension: "png")
