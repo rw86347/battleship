@@ -1,0 +1,204 @@
+import Foundation
+
+/// Thin Swift wrapper around the C shortMessage library copied from
+/// Dropbox/dev/shortMessage/lib/c (commit 29f732f).
+final class ShortMessageLink {
+    private var client: OpaquePointer?
+    private(set) var status = "shortMessage not started"
+    private(set) var identity = ""
+    private let queue = DispatchQueue(label: "battleship.shortmessage")
+    private var listening = false
+
+    static var identityDir: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("BattleshipRadar/shortmessage", isDirectory: true)
+    }
+
+    /// The permanent shortMessage account for this app (created Dec 19 2026).
+    static let expectedMD5 = "23b8e66c04d4474916c875e16b526ed6"
+
+    static var backupDir: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("BattleshipRadar/shortmessage-backup", isDirectory: true)
+    }
+
+    /// Reads only the public "md5" field of an identity.json. Never logs key material.
+    static func identityMD5(at url: URL) -> String? {
+        guard let data = try? Data(contentsOf: url),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let md5 = obj["md5"] as? String else { return nil }
+        return md5
+    }
+
+    /// Makes sure dir/identity.json is the permanent identity before sm_register runs.
+    /// Returns nil when it is safe to call sm_register (which then reuses the file),
+    /// or a reason to refuse when the permanent identity cannot be found.
+    static func preserveIdentity(dir: URL) -> String? {
+        let fm = FileManager.default
+        let live = dir.appendingPathComponent("identity.json")
+        let backup = backupDir.appendingPathComponent("identity.json")
+        if fm.fileExists(atPath: live.path) {
+            if identityMD5(at: live) == expectedMD5 { return nil }
+            // Live file is unreadable or a different account: do not overwrite it and do not register.
+            return "identity.json is not the saved account \(expectedMD5.prefix(8)); left unchanged"
+        }
+        guard fm.fileExists(atPath: backup.path), identityMD5(at: backup) == expectedMD5 else {
+            return "identity.json is missing and no valid backup exists; no new key was made"
+        }
+        do {
+            try fm.copyItem(at: backup, to: live)
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: live.path)
+        } catch {
+            return "could not restore identity.json from backup; no new key was made"
+        }
+        return identityMD5(at: live) == expectedMD5 ? nil : "restored identity did not match; not used"
+    }
+
+    /// Keeps the backup in step with the live identity (only ever the permanent one).
+    static func refreshBackup(dir: URL) {
+        let fm = FileManager.default
+        let live = dir.appendingPathComponent("identity.json")
+        let backup = backupDir.appendingPathComponent("identity.json")
+        guard identityMD5(at: live) == expectedMD5 else { return }
+        if fm.fileExists(atPath: backup.path), identityMD5(at: backup) == expectedMD5 { return }
+        try? fm.createDirectory(at: backupDir, withIntermediateDirectories: true)
+        if fm.fileExists(atPath: backup.path) { return } // never overwrite an existing backup
+        try? fm.copyItem(at: live, to: backup)
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: backup.path)
+    }
+
+    func start(onMessage: @escaping (_ senderMD5: String, _ senderName: String, _ text: String) -> Void) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let dir = ShortMessageLink.identityDir
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            // Keep the account (QR) identity forever: restore it from the backup if the
+            // live file is gone, and never let the library generate a replacement key.
+            if let problem = ShortMessageLink.preserveIdentity(dir: dir) {
+                DispatchQueue.main.async { self.status = "shortMessage identity kept: \(problem)" }
+                return
+            }
+            var created: Int32 = 0
+            var handle: OpaquePointer?
+            let rc = dir.path.withCString { path in
+                "Battleship Radar".withCString { name in
+                    sm_register(path, name, 1, &handle, &created)
+                }
+            }
+            guard rc == 0, let handle else {
+                DispatchQueue.main.async { self.status = "shortMessage could not start (\(rc))" }
+                return
+            }
+            self.client = handle
+            let md5 = String(cString: sm_md5(handle))
+            if created == 1 || md5 != ShortMessageLink.expectedMD5 {
+                // Should not happen because preserveIdentity ran first. Do not adopt a different key.
+                sm_close(handle)
+                self.client = nil
+                DispatchQueue.main.async { self.status = "shortMessage identity changed unexpectedly; not used" }
+                return
+            }
+            ShortMessageLink.refreshBackup(dir: dir)
+            DispatchQueue.main.async {
+                self.identity = md5
+                self.status = created == 1
+                    ? "shortMessage ready, new identity \(md5.prefix(8))"
+                    : "shortMessage ready, identity \(md5.prefix(8))"
+            }
+            self.listen(handle, onMessage: onMessage)
+        }
+    }
+
+    private func listen(_ handle: OpaquePointer, onMessage: @escaping (String, String, String) -> Void) {
+        listening = true
+        while listening {
+            var messages: UnsafeMutablePointer<sm_message>?
+            var count: Int = 0
+            let rc = sm_poll(handle, 25, &messages, &count)
+            if rc != 0 {
+                let err = String(cString: sm_last_error(handle))
+                DispatchQueue.main.async { self.status = "shortMessage: \(err)" }
+                Thread.sleep(forTimeInterval: 5)
+                continue
+            }
+            if let messages, count > 0 {
+                for i in 0..<count {
+                    let msg = messages[i]
+                    let sender = msg.sender_name != nil ? String(cString: msg.sender_name) : ""
+                    let senderID = msg.sender != nil ? String(cString: msg.sender) : ""
+                    let text = msg.text != nil ? String(cString: msg.text) : ""
+                    onMessage(senderID, sender, text)
+                }
+                sm_messages_free(messages, count)
+            }
+        }
+    }
+
+    // The polling thread holds the library lock during its 25 s long poll, so
+    // contact calls run on their own thread and may wait briefly for that lock.
+    private let contactQueue = DispatchQueue(label: "battleship.shortmessage.contacts")
+
+    // sm_qr_png_bytes does not use the client lock, so the QR is built on its own queue.
+    // The contacts queue can be stuck behind sm_contacts waiting for the lock that the
+    // 25 s long poll holds, which made the QR buttons appear to do nothing.
+    private let qrQueue = DispatchQueue(label: "battleship.shortmessage.qr")
+
+    /// PNG of this app's own contact QR, from sm_qr_png_bytes.
+    func ownQR(completion: @escaping (Data?) -> Void) {
+        qrQueue.async { [weak self] in
+            guard let self, let c = self.client else {
+                DispatchQueue.main.async { completion(nil) }
+                return
+            }
+            var bytes: UnsafeMutablePointer<UInt8>?
+            var len: Int = 0
+            let rc = sm_qr_png_bytes(c, &bytes, &len)
+            var data: Data?
+            if rc == 0, let bytes {
+                data = Data(bytes: bytes, count: len)
+                sm_bytes_free(bytes)
+            }
+            DispatchQueue.main.async { completion(data) }
+        }
+    }
+
+    /// Save a contact from a decoded contact-QR payload string. Nothing is sent.
+    func addContact(qrPayload: String, completion: @escaping (Bool, String, [(md5: String, name: String)]) -> Void) {
+        contactQueue.async { [weak self] in
+            guard let self, let c = self.client else {
+                DispatchQueue.main.async { completion(false, "shortMessage is not ready yet", []) }
+                return
+            }
+            let rc = qrPayload.withCString { sm_add_contact_qr(c, $0) }
+            let ok = rc == 0
+            let message = ok ? "" : String(cString: sm_last_error(c))
+            let list = ShortMessageLink.readContacts(c)
+            DispatchQueue.main.async { completion(ok, message, list) }
+        }
+    }
+
+    func contacts(completion: @escaping ([(md5: String, name: String)]) -> Void) {
+        contactQueue.async { [weak self] in
+            guard let self, let c = self.client else {
+                DispatchQueue.main.async { completion([]) }
+                return
+            }
+            let list = ShortMessageLink.readContacts(c)
+            DispatchQueue.main.async { completion(list) }
+        }
+    }
+
+    private static func readContacts(_ c: OpaquePointer) -> [(md5: String, name: String)] {
+        var list: UnsafeMutablePointer<sm_contact>?
+        var count: Int = 0
+        guard sm_contacts(c, &list, &count) == 0, let list else { return [] }
+        var result: [(md5: String, name: String)] = []
+        for i in 0..<count {
+            let md5 = list[i].md5 != nil ? String(cString: list[i].md5) : ""
+            let name = list[i].name != nil ? String(cString: list[i].name) : ""
+            result.append((md5, name))
+        }
+        sm_contacts_free(list, count)
+        return result
+    }
+}
