@@ -5,6 +5,49 @@ import Vision
 import ImageIO
 import UniformTypeIdentifiers
 
+/// Debug log for game messages and decisions, written to
+/// ~/Library/Application Support/BattleshipRadar/debug.log. When the file passes
+/// 1 MB it is moved to debug.log.1 (replacing the previous one), so it stays bounded.
+/// Game text, flags, turns and ship state are logged; keys and secrets are not.
+enum DebugLog {
+    private static let queue = DispatchQueue(label: "BattleshipRadar.DebugLog")
+    private static let maxBytes: UInt64 = 1_000_000
+    private static let formatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        f.timeZone = TimeZone.current
+        return f
+    }()
+    static var directory: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("BattleshipRadar", isDirectory: true)
+    }
+    static func log(_ message: String) {
+        let stamp = formatter.string(from: Date())
+        let line = "\(stamp) \(message)\n"
+        queue.async {
+            let fm = FileManager.default
+            let dir = directory
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            let url = dir.appendingPathComponent("debug.log")
+            if let size = (try? fm.attributesOfItem(atPath: url.path)[.size]) as? UInt64, size > maxBytes {
+                let old = dir.appendingPathComponent("debug.log.1")
+                try? fm.removeItem(at: old)
+                try? fm.moveItem(at: url, to: old)
+            }
+            guard let data = line.data(using: .utf8) else { return }
+            if let h = try? FileHandle(forWritingTo: url) {
+                defer { try? h.close() }
+                _ = try? h.seekToEnd()
+                try? h.write(contentsOf: data)
+            } else {
+                try? data.write(to: url)
+            }
+        }
+    }
+}
+
+
 
 enum GameSound: String {
     case rocket, cannon, explosion, splash
@@ -204,6 +247,7 @@ final class GameModel: ObservableObject {
     /// message goes directly over the local network; otherwise (or if the local send is
     /// not acknowledged) it goes through the shortMessage relay as before.
     func sendGameText(to md5: String, text: String, completion: @escaping (Bool, String) -> Void) {
+        DebugLog.log("OUT to=\(md5.prefix(8)) text=\(text) | \(debugState())")
         nearby.send(to: md5, text: text) { [weak self] delivered, mid in
             guard let self else { return }
             if delivered {
@@ -291,6 +335,7 @@ final class GameModel: ObservableObject {
     }
 
     func save() {
+        logEndDecisionIfChanged()
         let saved = Saved(ships: ships, myMarks: myMarks, theirMarks: theirMarks, enemyShips: enemyShips, gameStarted: gameStarted, turnID: turnID, pendingShotCell: pendingShotCell, soloPlay: soloPlay, computerShips: computerShips,
                    awaitingFriendConnection: awaitingFriendConnection, friendSetup: friendSetup,
                    myShipsReady: myShipsReady, theirShipsReady: theirShipsReady,
@@ -324,6 +369,7 @@ final class GameModel: ObservableObject {
             }
             self.beginTurnIfNeeded()
             self.updateTurnReminder()
+            self.sendPendingNewGame()
             self.handshakeTick()
             if !self.link.status.hasPrefix("shortMessage ready") { return }
             if self.contacts.isEmpty && !self.contactsLoaded {
@@ -445,12 +491,52 @@ final class GameModel: ObservableObject {
         !ships.isEmpty && ships.allSatisfy { isSunk($0) }
     }
 
+    /// True in a game against a friend over the protocol, where the friend's fleet is not known here.
+    var isFriendGame: Bool {
+        !soloPlay && opponentMD5?.lowercased() != GameModel.builtInOpponentMD5
+    }
+
     var enemyFleetSunk: Bool {
+        if isFriendGame {
+            // In a friend game knownEnemyShips only lists the ships the friend reported sunk,
+            // so "every known ship is sunk" is true after the first sunk report.
+            // Win only when all five ship kinds have been reported sunk, or all 17 ship cells are hits.
+            let sunkKinds = Set(knownEnemyShips.filter { enemyShipSunk($0) }.map { $0.kind })
+            let reported = Set(ShipKind.allCases.filter { enemyShips[$0.rawValue] == .sunk })
+            if sunkKinds.count == ShipKind.allCases.count || reported.count == ShipKind.allCases.count { return true }
+            return theirMarks.values.filter { $0 == .hit }.count >= 17
+        }
         let fleet = enemyFleet()
         if !fleet.isEmpty {
             return fleet.allSatisfy { enemyShipSunk($0) }
         }
         return theirMarks.values.filter { $0 == .hit }.count >= 17
+    }
+
+    /// Snapshot of the game state for the debug log.
+    func debugState() -> String {
+        let known = knownEnemyShips.map { $0.kind.rawValue }.sorted().joined(separator: ",")
+        let enemy = enemyShips.keys.sorted().map { "\($0)=\(enemyShips[$0]!)" }.joined(separator: ",")
+        let hits = theirMarks.values.filter { $0 == .hit }.count
+        return "started=\(gameStarted) friend=\(friendSetup) solo=\(soloPlay) myReady=\(myShipsReady) theirReady=\(theirShipsReady) "
+            + "turn=\(turnID?.prefix(8) ?? "nil") myTurn=\(isMyTurn) coin=\(coinFirstID?.prefix(8) ?? "nil") "
+            + "knownEnemyShips=[\(known)] enemyShips={\(enemy)} theirHits=\(hits) mySunk=\(myFleetSunk) enemySunk=\(enemyFleetSunk)"
+    }
+
+    private var lastLoggedEnd: String? = nil
+    /// Logs the end-of-game decision, with the reason, whenever it changes.
+    func logEndDecisionIfChanged() {
+        let end = endMessage
+        guard end != lastLoggedEnd else { return }
+        lastLoggedEnd = end
+        var reason = "game still going"
+        if !gameStarted { reason = "game not started" }
+        else if enemyFleetSunk {
+            let sunkKinds = knownEnemyShips.filter { enemyShipSunk($0) }.map { $0.kind.rawValue }.sorted()
+            let hits = theirMarks.values.filter { $0 == .hit }.count
+            reason = "enemy fleet sunk: friendGame=\(isFriendGame) sunkKnownKinds=\(sunkKinds) theirHits=\(hits)"
+        } else if myFleetSunk { reason = "all my ships sunk" }
+        DebugLog.log("END decision=\(end ?? "none") reason: \(reason) | \(debugState())")
     }
 
     /// Obvious end-of-game result. Nil while the game is still going.
@@ -462,7 +548,79 @@ final class GameModel: ObservableObject {
     }
 
     /// Start over: clear the shots and unlock the ships so they can be placed again.
+    /// In a friend game, also tell the friend over the protocol so their screen resets too.
     func newGame() {
+        let tellFriend = !soloPlay && friendSetup && opponentMD5 != nil
+            && opponentMD5?.lowercased() != GameModel.builtInOpponentMD5
+        let friend = opponentMD5
+        let gid = gameID
+        DebugLog.log("NEWGAME pressed locally; tellFriend=\(tellFriend) | \(debugState())")
+        resetForNewGame()
+        if tellFriend, let friend, let gid {
+            let token = String(Int(Date().timeIntervalSince1970 * 1000))
+            pendingNewGame = (friend, "\(gid) NEWGAME \(token)", Date().addingTimeInterval(60))
+            sendPendingNewGame()
+        }
+    }
+
+    private var pendingNewGame: (friend: String, text: String, until: Date)? = nil
+    private var lastNewGameSend = Date.distantPast
+
+    /// Sends the pending NEWGAME, repeating every 3 seconds for up to 60 seconds in case it is lost.
+    /// Stops once the friend answers with CONNECT or READY, or a new game has started here.
+    func sendPendingNewGame() {
+        guard let p = pendingNewGame else { return }
+        if Date() > p.until || gameStarted {
+            DebugLog.log("NEWGAME repeats stopped (\(gameStarted ? "a new game started here" : "60 seconds passed"))")
+            pendingNewGame = nil
+            return
+        }
+        guard Date().timeIntervalSince(lastNewGameSend) >= 3 else { return }
+        lastNewGameSend = Date()
+        sendGameText(to: p.friend, text: p.text) { ok, detail in
+            DebugLog.log("NEWGAME send result ok=\(ok) \(detail)")
+        }
+    }
+
+    private func stopNewGameRepeats(from senderID: String, why: String) {
+        if let p = pendingNewGame, p.friend.lowercased() == senderID {
+            DebugLog.log("NEWGAME repeats stopped: \(why) from \(senderID.prefix(8))")
+            pendingNewGame = nil
+        }
+    }
+
+    /// The friend pressed New game. Reset this game the same way, keep the friend and names,
+    /// and do not send NEWGAME back.
+    func receiveNewGame(game: String, token: String, senderID: String) {
+        guard !senderID.isEmpty, senderID != link.identity.lowercased(),
+              senderID != GameModel.builtInOpponentMD5 else { return }
+        guard let mine = GameModel.gameID(myID: link.identity, opponentID: senderID), mine == game else {
+            DebugLog.log("NEWGAME ignored from \(senderID.prefix(8)): not this pair")
+            return
+        }
+        let isCurrent = opponentMD5?.lowercased() == senderID
+        guard isCurrent || awaitingFriendConnection else {
+            DebugLog.log("NEWGAME ignored from \(senderID.prefix(8)): not the opponent")
+            return
+        }
+        let key = "lastNewGameToken." + senderID
+        if let last = UserDefaults.standard.string(forKey: key), let l = UInt64(last), let t = UInt64(token), t <= l {
+            DebugLog.log("NEWGAME repeat ignored from \(senderID.prefix(8)) token=\(token)")
+            return
+        }
+        UserDefaults.standard.set(token, forKey: key)
+        if soloPlay {
+            DebugLog.log("NEWGAME ignored from \(senderID.prefix(8)): playing the computer")
+            return
+        }
+        DebugLog.log("NEWGAME received from \(senderID.prefix(8)) token=\(token); resetting | \(debugState())")
+        pendingNewGame = nil
+        resetForNewGame()
+        status = "Your friend started a new game. Choose the computer or a friend."
+        save()
+    }
+
+    private func resetForNewGame() {
         awaitingFriendConnection = false
         friendSetup = false
         myShipsReady = false
@@ -643,6 +801,7 @@ final class GameModel: ObservableObject {
         for c in ship.cells { theirMarks[key(row: c.row, col: c.col)] = .hit }
         enemyShips[kind.rawValue] = .sunk
         refreshEnemySidebar()
+        DebugLog.log("SUNK report recorded kind=\(kind.rawValue) | \(debugState()) end=\(endMessage ?? "none")")
         save()
     }
 
@@ -881,6 +1040,8 @@ final class GameModel: ObservableObject {
     }
 
     enum IncomingGameMessage: Equatable {
+    /// The friend pressed New game: reset this game too. Token tells repeats apart.
+    case newGame(game: String, token: String)
         /// Opponent fired at one of my squares.
         case incomingShot(game: String?, cell: String)
         /// Result of a shot I fired (cell may be nil if the reply omitted it).
@@ -945,6 +1106,25 @@ final class GameModel: ObservableObject {
         return Heartbeat(game: parts[0].lowercased(), turn: id(parts[2]), coin: id(parts[3]),
                          ready: parts[4] == "1", started: parts[5] == "1",
                          pending: cell(parts[6]), answer: cell(parts[7]))
+    }
+
+    /// Protocol version of this build. Sent as "<game id> PROTO <version>".
+    /// Builds before this one never send PROTO, so a friend who never sends it runs an older protocol.
+    static let protocolVersion = 2
+
+    /// "<game id> PROTO <version>"
+    static func parseProto(_ text: String) -> (game: String, version: Int)? {
+        let parts = text.trimmingCharacters(in: .whitespacesAndNewlines).uppercased().split(separator: " ").map(String.init)
+        guard parts.count == 3, isGameID(parts[0]), parts[1] == "PROTO", let v = Int(parts[2]), v > 0 else { return nil }
+        return (parts[0].lowercased(), v)
+    }
+
+    /// "<game id> NEWGAME <token>"
+    static func parseNewGame(_ text: String) -> (game: String, token: String)? {
+        let parts = text.trimmingCharacters(in: .whitespacesAndNewlines).uppercased().split(separator: " ").map(String.init)
+        guard parts.count == 3, isGameID(parts[0]), parts[1] == "NEWGAME",
+              !parts[2].isEmpty, parts[2].allSatisfy({ $0.isNumber }) else { return nil }
+        return (parts[0].lowercased(), parts[2])
     }
 
     static func parseGameMessage(_ text: String) -> IncomingGameMessage {
@@ -1081,6 +1261,7 @@ final class GameModel: ObservableObject {
         }
         coinFirstID = first
         turnID = first
+        DebugLog.log("COIN first=\(first.prefix(8)) announce=\(announce) myTurn=\(isMyTurn)")
         if isMyTurn {
             view = .theirs
             status = "Coin toss: you shoot first."
@@ -1106,7 +1287,7 @@ final class GameModel: ObservableObject {
     private var turnReminderWasOn = false
     private var lastTurnBeep = Date.distantPast
     /// Seconds between the soft reminder beeps while it stays my turn.
-    private let turnBeepInterval: TimeInterval = 8
+    private let turnBeepInterval: TimeInterval = 1
 
     /// Called from the periodic timer: beep once when the turn becomes mine,
     /// then softly every turnBeepInterval seconds while it stays mine.
@@ -1135,6 +1316,7 @@ final class GameModel: ObservableObject {
         let ids = gid.split(separator: "-").map(String.init)
         let me = link.identity.lowercased()
         turnID = mine ? me : ids.first { $0 != me }
+        DebugLog.log("TURN set mine=\(mine) turnID=\(turnID?.prefix(8) ?? "nil")")
         if mine { view = .theirs }
     }
 
@@ -1237,6 +1419,61 @@ final class GameModel: ObservableObject {
               let opp = opponentMD5?.lowercased(), opp != GameModel.builtInOpponentMD5,
               opp != link.identity.lowercased(), let text = heartbeatText() else { return }
         sendGameText(to: opp, text: text) { _, _ in }
+        sendProtoVersion(to: opp)
+    }
+
+    // MARK: protocol version
+
+    /// The friend's protocol version, by friend id. Missing means that friend never sent one.
+    @Published var friendProtoVersions: [String: Int] = [:]
+    /// When this computer first heard from each friend in this run, to allow time for their PROTO to arrive.
+    private var firstHeardFromFriend: [String: Date] = [:]
+    private var lastProtoSent = Date.distantPast
+    private var loggedProtoNotice: String? = nil
+
+    func noteHeardFromFriend(_ senderID: String) {
+        guard !senderID.isEmpty, firstHeardFromFriend[senderID] == nil else { return }
+        firstHeardFromFriend[senderID] = Date()
+    }
+
+    /// Sends "<game id> PROTO <version>" at most every 10 seconds. Older builds show it as a plain message and ignore it.
+    func sendProtoVersion(to opp: String) {
+        guard Date().timeIntervalSince(lastProtoSent) >= 10,
+              let gid = GameModel.gameID(myID: link.identity, opponentID: opp) else { return }
+        lastProtoSent = Date()
+        sendGameText(to: opp, text: "\(gid) PROTO \(GameModel.protocolVersion)") { _, _ in }
+    }
+
+    func receiveProto(version: Int, game: String, senderID: String) {
+        guard !senderID.isEmpty, senderID != link.identity.lowercased() else { return }
+        guard let mine = GameModel.gameID(myID: link.identity, opponentID: senderID), mine == game else {
+            DebugLog.log("PROTO ignored from \(senderID.prefix(8)): not this pair")
+            return
+        }
+        noteHeardFromFriend(senderID)
+        if friendProtoVersions[senderID] != version {
+            friendProtoVersions[senderID] = version
+            DebugLog.log("PROTO from \(senderID.prefix(8)): friend version \(version), mine \(GameModel.protocolVersion)\(version == GameModel.protocolVersion ? " (match)" : " (MISMATCH)")")
+        }
+    }
+
+    /// Warning shown when the friend's protocol version differs, or the friend never sent one. Nil when they match.
+    var protocolNotice: String? {
+        guard !soloPlay, let opp = opponentMD5?.lowercased(), opp != GameModel.builtInOpponentMD5,
+              friendSetup || awaitingFriendConnection || gameStarted else { return nil }
+        let mine = GameModel.protocolVersion
+        let who = friendDisplayName(opp)
+        var notice: String? = nil
+        if let theirs = friendProtoVersions[opp] {
+            if theirs != mine { notice = "Protocol mismatch: this computer uses protocol \(mine), \(who) uses protocol \(theirs)." }
+        } else if let first = firstHeardFromFriend[opp], Date().timeIntervalSince(first) > 20 {
+            notice = "\(who) has not sent a protocol version, so they are using an older protocol than this computer (protocol \(mine))."
+        }
+        if notice != loggedProtoNotice {
+            loggedProtoNotice = notice
+            DebugLog.log("PROTO check: mine \(mine), friend \(opp.prefix(8)) \(friendProtoVersions[opp].map(String.init) ?? "none received"); \(notice ?? "versions match or still waiting")")
+        }
+        return notice
     }
 
     /// Whose turn it is, worked out from the coin toss and the shots recorded on this computer.
@@ -1459,6 +1696,7 @@ final class GameModel: ObservableObject {
     }
 
     func handleHandshake(_ kind: String, game: String?, senderID: String, sender rawSender: String) {
+        stopNewGameRepeats(from: senderID, why: kind)
         let sender = displaySender(senderID: senderID, fallback: rawSender)
         guard !senderID.isEmpty else { return }
         let isCurrentOpponent = opponentMD5?.lowercased() == senderID
@@ -1489,6 +1727,7 @@ final class GameModel: ObservableObject {
             if myShipsReady { sendHandshake("READY", to: senderID) }
         } else if kind == "READY" {
             theirShipsReady = true
+            DebugLog.log("READY theirs received; myReady=\(myShipsReady) gameStarted=\(gameStarted)")
             if !answeredConnect.contains(senderID) {
                 answeredConnect.insert(senderID)
                 sendHandshake("CONNECT", to: senderID)
@@ -1514,6 +1753,7 @@ final class GameModel: ObservableObject {
             return
         }
         myShipsReady = true
+        DebugLog.log("READY mine pressed; theirReady=\(theirShipsReady)")
         showNewGameWizard = false
         if let opp = opponentMD5, !soloPlay { sendHandshake("READY", to: opp) }
         status = friendSetupStatus
@@ -1527,9 +1767,19 @@ final class GameModel: ObservableObject {
     }
 
     func applyMessage(senderID: String, sender: String, text: String) {
+        noteHeardFromFriend(senderID.lowercased())
+        DebugLog.log("IN from=\(senderID.prefix(8)) text=\(text) solo=\(soloPlay) | \(debugState())")
         // A friend's NAME is only about who they are, so keep it even while playing the computer.
         if let named = GameModel.parseNameMessage(text) {
             receiveFriendName(named.name, game: named.game, senderID: senderID.lowercased())
+            return
+        }
+        if let proto = GameModel.parseProto(text) {
+            receiveProto(version: proto.version, game: proto.game, senderID: senderID.lowercased())
+            return
+        }
+        if let reset = GameModel.parseNewGame(text) {
+            receiveNewGame(game: reset.game, token: reset.token, senderID: senderID.lowercased())
             return
         }
         if soloPlay { return }
@@ -1542,6 +1792,8 @@ final class GameModel: ObservableObject {
         let tag: String?
         switch parsed {
         case .incomingShot(let g, _), .result(let g, _, _), .handshake(let g, _), .coin(let g, _), .sunkShip(let g, _, _, _), .shipHit(let g, _): tag = g
+        case .newGame:
+            return // handled above
         case .otherGame(let game):
             status = "Ignored a message for another game (\(game)) from \(sender)"
             return
@@ -2770,6 +3022,9 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text(model.status).foregroundStyle(.green).lineLimit(1)
                 Text(model.linkStatus).foregroundStyle(.green.opacity(0.8)).font(.caption).lineLimit(1)
+                if let notice = model.protocolNotice {
+                    Text(notice).foregroundStyle(.yellow).font(.caption).bold().lineLimit(2)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 12)
