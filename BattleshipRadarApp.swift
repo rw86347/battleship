@@ -110,6 +110,8 @@ final class GameModel: ObservableObject {
     @Published var gameStarted = false
     /// Account id (md5) of the player whose turn it is. nil until the game and opponent are known.
     @Published var turnID: String? = nil
+    /// Friend-game coin toss. Nil until the toss is known. The lower account id tosses.
+    @Published var coinFirstID: String? = nil
     /// Cell name (e.g. "C4") of our most recent outgoing SHOT awaiting a HIT/MISS reply.
     @Published var pendingShotCell: String? = nil
     /// Shot clicked when it was not my turn. Fired automatically when my turn arrives.
@@ -167,6 +169,7 @@ final class GameModel: ObservableObject {
         var myShipsReady: Bool?
         var theirShipsReady: Bool?
         var friendWizardOpen: Bool?
+        var coinFirstID: String?
     }
 
     init() {
@@ -178,6 +181,7 @@ final class GameModel: ObservableObject {
             enemyShips = saved.enemyShips
             gameStarted = saved.gameStarted ?? false
             turnID = saved.turnID
+            coinFirstID = saved.coinFirstID
             pendingShotCell = saved.pendingShotCell
             soloPlay = saved.soloPlay ?? false
             computerShips = saved.computerShips ?? []
@@ -210,7 +214,8 @@ final class GameModel: ObservableObject {
         let saved = Saved(ships: ships, myMarks: myMarks, theirMarks: theirMarks, enemyShips: enemyShips, gameStarted: gameStarted, turnID: turnID, pendingShotCell: pendingShotCell, soloPlay: soloPlay, computerShips: computerShips,
                    awaitingFriendConnection: awaitingFriendConnection, friendSetup: friendSetup,
                    myShipsReady: myShipsReady, theirShipsReady: theirShipsReady,
-                   friendWizardOpen: showNewGameWizard && newGameWizardStep == 1 && awaitingFriendConnection)
+                   friendWizardOpen: showNewGameWizard && newGameWizardStep == 1 && awaitingFriendConnection,
+                   coinFirstID: coinFirstID)
         if let data = try? JSONEncoder().encode(saved) {
             try? data.write(to: saveURL, options: .atomic)
         }
@@ -310,6 +315,10 @@ final class GameModel: ObservableObject {
                 status = "\(name) is already queued. It will fire on your turn."
                 return
             }
+            if waitingForCoinToss {
+                status = "Coin toss: waiting to see who shoots first."
+                return
+            }
             guard isMyTurn, pendingShotCell == nil else {
                 queuedShotCell = name
                 if let pending = pendingShotCell {
@@ -379,6 +388,7 @@ final class GameModel: ObservableObject {
         enemyShips = [:]
         gameStarted = false
         turnID = nil
+        coinFirstID = nil
         view = .mine
         selectedShip = ships.isEmpty ? .carrier : nil
         if soloPlay {
@@ -615,6 +625,11 @@ final class GameModel: ObservableObject {
         }
         gameStarted = true
         status = "Game started. Your ships are locked."
+        if friendSetup && !soloPlay {
+            beginFriendCoinToss()
+            save()
+            return
+        }
         if let first = firstShooterID {
             turnID = first
             if isMyTurn {
@@ -724,6 +739,8 @@ final class GameModel: ObservableObject {
         case otherGame(String)
         /// Friend game handshake: CONNECT (I have your QR / let's play) or READY (my ships are set up).
         case handshake(game: String?, kind: String)
+        /// Coin toss result: the account id that shoots first.
+        case coin(game: String?, firstID: String)
         case notAGameMessage
     }
 
@@ -775,6 +792,7 @@ final class GameModel: ObservableObject {
         case "SHOT", "FIRE": return .incomingShot(game: tag, cell: parts[1])
         case "HIT": return .result(game: tag, hit: true, cell: parts[1])
         case "MISS": return .result(game: tag, hit: false, cell: parts[1])
+        case "FIRST": return .coin(game: tag, firstID: parts[1].lowercased())
         default: return .notAGameMessage
         }
     }
@@ -788,9 +806,70 @@ final class GameModel: ObservableObject {
 
     /// Turn handling. Their view is where I fire, so when it becomes my turn show Their view.
     func beginTurnIfNeeded() {
+        if friendSetup && !soloPlay {
+            guard gameStarted else { return }
+            if let coin = coinFirstID {
+                if turnID == nil { turnID = coin; save() }
+            } else if iTossTheCoin {
+                beginFriendCoinToss()
+            }
+            return
+        }
         guard gameStarted, turnID == nil, let first = firstShooterID else { return }
         turnID = first
         if isMyTurn { view = .theirs }
+        save()
+    }
+
+    var iTossTheCoin: Bool {
+        guard let gid = gameID else { return false }
+        let ids = gid.split(separator: "-").map(String.init)
+        return ids.first == link.identity.lowercased()
+    }
+
+    var waitingForCoinToss: Bool {
+        friendSetup && !soloPlay && gameStarted && coinFirstID == nil
+    }
+
+    /// The lower account id flips the coin and tells the friend who shoots first.
+    func beginFriendCoinToss() {
+        guard friendSetup, !soloPlay, gameStarted else { return }
+        if let coin = coinFirstID {
+            applyCoin(coin, announce: iTossTheCoin)
+            return
+        }
+        guard iTossTheCoin, let gid = gameID else {
+            turnID = nil
+            status = "Game started. Coin toss: waiting to see who shoots first."
+            save()
+            return
+        }
+        let ids = gid.split(separator: "-").map(String.init)
+        guard ids.count == 2 else { return }
+        let first = Bool.random() ? ids[0] : ids[1]
+        applyCoin(first, announce: true)
+    }
+
+    func applyCoin(_ first: String, announce: Bool) {
+        let first = first.lowercased()
+        guard let gid = gameID else { return }
+        let ids = Set(gid.split(separator: "-").map(String.init))
+        guard ids.contains(first) else { return }
+        if let existing = coinFirstID, existing != first {
+            // Keep the toss that was already agreed.
+            return
+        }
+        coinFirstID = first
+        turnID = first
+        if isMyTurn {
+            view = .theirs
+            status = "Coin toss: you shoot first."
+        } else {
+            status = "Coin toss: your friend shoots first."
+        }
+        if announce, let opp = opponentMD5 {
+            link.sendText(to: opp, text: "\(gid) FIRST \(first)") { _, _ in }
+        }
         save()
     }
 
@@ -860,6 +939,11 @@ final class GameModel: ObservableObject {
         if handshakeTicks % 5 == 0, friendSetup, !gameStarted, !theirShipsReady,
            let opp = opponentMD5, opp != GameModel.builtInOpponentMD5 {
             sendHandshake(myShipsReady ? "READY" : "CONNECT", to: opp)
+        }
+        if handshakeTicks % 5 == 0, friendSetup, !soloPlay, gameStarted,
+           let coin = coinFirstID, iTossTheCoin, myMarks.isEmpty, theirMarks.isEmpty,
+           let opp = opponentMD5, let gid = gameID {
+            link.sendText(to: opp, text: "\(gid) FIRST \(coin)") { _, _ in }
         }
     }
     private var handshakeTicks = 0
@@ -956,7 +1040,7 @@ final class GameModel: ObservableObject {
         let parsed = GameModel.parseGameMessage(text)
         let tag: String?
         switch parsed {
-        case .incomingShot(let g, _), .result(let g, _, _), .handshake(let g, _): tag = g
+        case .incomingShot(let g, _), .result(let g, _, _), .handshake(let g, _), .coin(let g, _): tag = g
         case .otherGame(let game):
             status = "Ignored a message for another game (\(game)) from \(sender)"
             return
@@ -968,6 +1052,18 @@ final class GameModel: ObservableObject {
         if case .handshake(let g, let kind) = parsed {
             // A CONNECT names the sender's pair, which differs from the current opponent's pair.
             handleHandshake(kind, game: g, senderID: from, sender: sender)
+            return
+        }
+        if case .coin(_, let firstID) = parsed {
+            if let why = gameMismatch(tag) {
+                status = "Ignored a coin toss from \(sender): \(why)"
+                return
+            }
+            if let opp = opponentMD5?.lowercased(), !from.isEmpty, from != opp { return }
+            if !gameStarted, friendSetup, myShipsReady, theirShipsReady {
+                startGame()
+            }
+            applyCoin(firstID, announce: false)
             return
         }
         if let why = gameMismatch(tag) {
@@ -997,8 +1093,15 @@ final class GameModel: ObservableObject {
             }
             let k = key(row: cell.row, col: cell.col)
             let name = cellName(row: cell.row, col: cell.col)
-            let hit = ship(at: cell.row, col: cell.col) != nil
-            myMarks[k] = hit ? .hit : .miss
+            let already = myMarks[k]
+            if friendSetup, !soloPlay, gameStarted, isMyTurn, pendingShotCell == nil, already == nil {
+                status = "Ignored an out-of-turn shot at \(name) from \(sender)."
+                return
+            }
+            let hit = already == .hit || (already == nil && ship(at: cell.row, col: cell.col) != nil)
+            if already == nil {
+                myMarks[k] = hit ? .hit : .miss
+            }
             SoundPlayer.shared.play(.cannon)
             SoundPlayer.shared.impact(hit: hit, after: 0.35)
             // The player who received and resolved a shot gets the next turn.
@@ -1018,6 +1121,7 @@ final class GameModel: ObservableObject {
         case .result(_, let hit, let cellText):
             // A result of my shot goes on Their view (their waters).
             // Fall back to the remembered pending shot cell if the reply omitted the cell.
+            let wasWaiting = pendingShotCell != nil
             let resolvedText = cellText ?? pendingShotCell ?? ""
             guard let cell = parseCell(resolvedText) else {
                 status = "Message from \(sender): \(text)"
@@ -1030,7 +1134,11 @@ final class GameModel: ObservableObject {
             if cellText == nil || pendingShotCell?.uppercased() == name {
                 pendingShotCell = nil
             }
-            status = "\(hit ? "Hit" : "Miss") at \(name) on their waters (from \(sender))"
+            if wasWaiting {
+                // One shot per turn: after the result, the friend shoots.
+                setTurn(mine: false)
+            }
+            status = "\(hit ? "Hit" : "Miss") at \(name) on their waters (from \(sender)). \(wasWaiting ? "Their turn." : "")"
             loadKnownEnemyShips()
             refreshEnemySidebar()
             save()
