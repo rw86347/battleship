@@ -146,11 +146,22 @@ final class ShortMessageLink {
     // 25 s long poll holds, which made the QR buttons appear to do nothing.
     private let qrQueue = DispatchQueue(label: "battleship.shortmessage.qr")
 
-    /// PNG of this app's own contact QR, from sm_qr_png_bytes.
+    /// This app's own contact QR PNG, cached on disk and keyed by the identity md5.
+    /// The cached PNG is reused on every call and across launches while the identity is unchanged;
+    /// it is made again only when the identity md5 changes.
     func ownQR(completion: @escaping (Data?) -> Void) {
         qrQueue.async { [weak self] in
             guard let self, let c = self.client else {
                 DispatchQueue.main.async { completion(nil) }
+                return
+            }
+            let md5 = String(cString: sm_md5(c)).lowercased()
+            let cacheDir = ShortMessageLink.identityDir.deletingLastPathComponent()
+                .appendingPathComponent("qr-cache", isDirectory: true)
+            let cacheURL = cacheDir.appendingPathComponent("own-qr-\(md5).png")
+            if !md5.isEmpty, let cached = try? Data(contentsOf: cacheURL), cached.count > 8,
+               cached.prefix(4) == Data([0x89, 0x50, 0x4E, 0x47]) {
+                DispatchQueue.main.async { completion(cached) }
                 return
             }
             var bytes: UnsafeMutablePointer<UInt8>?
@@ -160,6 +171,10 @@ final class ShortMessageLink {
             if rc == 0, let bytes {
                 data = Data(bytes: bytes, count: len)
                 sm_bytes_free(bytes)
+            }
+            if let data, !md5.isEmpty {
+                try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+                try? data.write(to: cacheURL, options: .atomic)
             }
             DispatchQueue.main.async { completion(data) }
         }

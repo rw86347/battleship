@@ -126,6 +126,17 @@ final class GameModel: ObservableObject {
     @Published var newGameWizardStep = 0
     /// Image imported from a friend during the new-game wizard.
     @Published var friendQRImage: NSImage?
+    /// Friend chosen in the new-game wizard; waiting for the friend's CONNECT message
+    /// or for this app to import the friend's QR.
+    @Published var awaitingFriendConnection = false
+    /// A friend is connected and ships are being set up. Play starts only when both are ready.
+    @Published var friendSetup = false
+    /// This player pressed "Ships ready". Ships are locked from then on.
+    @Published var myShipsReady = false
+    /// The friend sent READY (or fired, which means they are ready).
+    @Published var theirShipsReady = false
+    /// Ships can no longer be moved or rotated.
+    var shipsLocked: Bool { gameStarted || myShipsReady }
     /// The computer opponent's hidden fleet. Not drawn until a ship is sunk.
     var computerShips: [PlacedShip] = []
     static let builtInOpponentMD5 = "fdbe74c7fd0fe3e21fe4db9411055b72"
@@ -149,6 +160,11 @@ final class GameModel: ObservableObject {
         var pendingShotCell: String?
         var soloPlay: Bool?
         var computerShips: [PlacedShip]?
+        var awaitingFriendConnection: Bool?
+        var friendSetup: Bool?
+        var myShipsReady: Bool?
+        var theirShipsReady: Bool?
+        var friendWizardOpen: Bool?
     }
 
     init() {
@@ -163,12 +179,36 @@ final class GameModel: ObservableObject {
             pendingShotCell = saved.pendingShotCell
             soloPlay = saved.soloPlay ?? false
             computerShips = saved.computerShips ?? []
+            if let awaiting = saved.awaitingFriendConnection {
+                awaitingFriendConnection = awaiting
+                friendSetup = saved.friendSetup ?? false
+                myShipsReady = saved.myShipsReady ?? false
+                theirShipsReady = saved.theirShipsReady ?? false
+                if saved.friendWizardOpen ?? false {
+                    newGameWizardStep = 1
+                    showNewGameWizard = true
+                }
+            } else if !(saved.soloPlay ?? false) && !(saved.gameStarted ?? false) {
+                // Saved by an older build during a friend new game that had not started:
+                // keep waiting for the friend, with the friend step of the wizard open.
+                awaitingFriendConnection = true
+                newGameWizardStep = 1
+                showNewGameWizard = true
+            }
+            if awaitingFriendConnection {
+                status = "Waiting for your friend. Export your QR PNG, or import the image your friend sent."
+            } else if friendSetup && !gameStarted {
+                status = friendSetupStatus
+            }
         }
         selectedShip = ShipKind.allCases.first { k in !ships.contains { $0.kind == k } }
     }
 
     func save() {
-        let saved = Saved(ships: ships, myMarks: myMarks, theirMarks: theirMarks, enemyShips: enemyShips, gameStarted: gameStarted, turnID: turnID, pendingShotCell: pendingShotCell, soloPlay: soloPlay, computerShips: computerShips)
+        let saved = Saved(ships: ships, myMarks: myMarks, theirMarks: theirMarks, enemyShips: enemyShips, gameStarted: gameStarted, turnID: turnID, pendingShotCell: pendingShotCell, soloPlay: soloPlay, computerShips: computerShips,
+                   awaitingFriendConnection: awaitingFriendConnection, friendSetup: friendSetup,
+                   myShipsReady: myShipsReady, theirShipsReady: theirShipsReady,
+                   friendWizardOpen: showNewGameWizard && newGameWizardStep == 1 && awaitingFriendConnection)
         if let data = try? JSONEncoder().encode(saved) {
             try? data.write(to: saveURL, options: .atomic)
         }
@@ -187,6 +227,7 @@ final class GameModel: ObservableObject {
                 self.linkStatus = self.link.status
             }
             self.beginTurnIfNeeded()
+            self.handshakeTick()
             if !self.link.status.hasPrefix("shortMessage ready") { return }
             if self.contacts.isEmpty && !self.contactsLoaded {
                 self.contactsLoaded = true
@@ -321,6 +362,10 @@ final class GameModel: ObservableObject {
 
     /// Start over: clear the shots and unlock the ships so they can be placed again.
     func newGame() {
+        awaitingFriendConnection = false
+        friendSetup = false
+        myShipsReady = false
+        theirShipsReady = false
         myMarks = [:]
         theirMarks = [:]
         pendingShotCell = nil
@@ -341,11 +386,17 @@ final class GameModel: ObservableObject {
 
     func chooseComputerForNewGame() {
         showNewGameWizard = false
+        awaitingFriendConnection = false
+        friendSetup = false
         playComputer()
     }
 
     func chooseFriendForNewGame() {
         soloPlay = false
+        awaitingFriendConnection = true
+        friendSetup = false
+        myShipsReady = false
+        theirShipsReady = false
         newGameWizardStep = 1
         friendQRImage = nil
         status = "New game against a friend. Export your QR PNG, or import the image your friend sent."
@@ -465,8 +516,8 @@ final class GameModel: ObservableObject {
     /// Drop from the sidebar or a move of a placed ship. row/col is the ship's first cell.
     @discardableResult
     func dropShip(_ kind: ShipKind, row: Int, col: Int, horizontal dropHorizontal: Bool) -> Bool {
-        guard !gameStarted else {
-            status = "The game has started, so ships cannot be moved."
+        guard !shipsLocked else {
+            status = "Your ships are ready, so they cannot be moved."
             return false
         }
         let candidate = PlacedShip(kind: kind, row: row, col: col, horizontal: dropHorizontal)
@@ -487,8 +538,8 @@ final class GameModel: ObservableObject {
     /// Clicking a placed ship rotates it around its first cell.
     func rotateShip(_ kind: ShipKind) {
         guard let ship = ships.first(where: { $0.kind == kind }) else { return }
-        guard !gameStarted else {
-            status = "The game has started, so the \(kind.title) cannot be rotated."
+        guard !shipsLocked else {
+            status = "Your ships are ready, so the \(kind.title) cannot be rotated."
             return
         }
         var rotated = ship
@@ -506,8 +557,8 @@ final class GameModel: ObservableObject {
     /// Random placement, like the A key in the Linux text game: replaces the current
     /// placements with a legal random fleet of all five ships. Placement only; does not start the game.
     func placeRandomFleet() {
-        guard !gameStarted else {
-            status = "The game has started, so ships are locked."
+        guard !shipsLocked else {
+            status = "Your ships are ready, so they are locked."
             return
         }
         for _ in 0..<1000 {
@@ -543,6 +594,14 @@ final class GameModel: ObservableObject {
     }
 
     func startGame() {
+        if friendSetup && !(myShipsReady && theirShipsReady) {
+            shipsReady()
+            return
+        }
+        if awaitingFriendConnection {
+            status = "Waiting for your friend to connect before the game can start."
+            return
+        }
         let missing = ShipKind.allCases.filter { k in !ships.contains { $0.kind == k } }
         guard missing.isEmpty else {
             status = "Place all five ships before starting. Missing: " + missing.map { $0.title }.joined(separator: ", ") + "."
@@ -566,7 +625,7 @@ final class GameModel: ObservableObject {
     }
 
     func placeShip(row: Int, col: Int) {
-        guard !gameStarted else { return }
+        guard !shipsLocked else { return }
         let name = cellName(row: row, col: col)
         guard let kind = selectedShip else {
             if let existing = ship(at: row, col: col) {
@@ -596,6 +655,10 @@ final class GameModel: ObservableObject {
     }
 
     func removeShip(_ kind: ShipKind) {
+        guard !shipsLocked else {
+            status = "Your ships are ready, so they cannot be removed."
+            return
+        }
         ships.removeAll { $0.kind == kind }
         selectedShip = kind
         status = "Removed \(kind.title). Click a square to place it again."
@@ -653,6 +716,8 @@ final class GameModel: ObservableObject {
         /// Result of a shot I fired (cell may be nil if the reply omitted it).
         case result(game: String?, hit: Bool, cell: String?)
         case otherGame(String)
+        /// Friend game handshake: CONNECT (I have your QR / let's play) or READY (my ships are set up).
+        case handshake(game: String?, kind: String)
         case notAGameMessage
     }
 
@@ -694,6 +759,7 @@ final class GameModel: ObservableObject {
             parts.removeFirst()
         }
         if parts.count == 1 {
+            if parts[0] == "CONNECT" || parts[0] == "READY" { return .handshake(game: tag, kind: parts[0]) }
             if parts[0] == "HIT" { return .result(game: tag, hit: true, cell: nil) }
             if parts[0] == "MISS" { return .result(game: tag, hit: false, cell: nil) }
             return .notAGameMessage
@@ -742,12 +808,149 @@ final class GameModel: ObservableObject {
         if mine { view = .theirs }
     }
 
+    var friendSetupStatus: String {
+        if myShipsReady && !theirShipsReady {
+            return "Your ships are ready and locked. Waiting for your friend to finish setting up ships."
+        }
+        if theirShipsReady && !myShipsReady {
+            return "Your friend is ready. Set up your ships, then press Ships ready."
+        }
+        return "Friend connected. Set up your ships, then press Ships ready. Play starts when you both are ready."
+    }
+
+    private func sendHandshake(_ kind: String, to md5: String) {
+        guard let gid = GameModel.gameID(myID: link.identity, opponentID: md5) else {
+            pendingHandshake.append((kind, md5))
+            return
+        }
+        link.sendText(to: md5, text: "\(gid) \(kind)") { [weak self] ok, detail in
+            guard let self, !ok else { return }
+            self.qrStatus = "Could not send \(kind) to your friend: \(detail)"
+        }
+    }
+    private var pendingHandshake: [(String, String)] = []
+
+    /// Called once a second: send handshakes that waited for shortMessage to start,
+    /// and repeat CONNECT while waiting, in case the friend was not listening yet.
+    func handshakeTick() {
+        if !pendingHandshake.isEmpty, !link.identity.isEmpty {
+            let todo = pendingHandshake
+            pendingHandshake = []
+            for (kind, md5) in todo { sendHandshake(kind, to: md5) }
+        }
+        handshakeTicks += 1
+        if showNewGameWizard, newGameWizardStep == 1, ownQR == nil, !loadingWizardQR,
+           link.status.hasPrefix("shortMessage ready") {
+            loadingWizardQR = true
+            link.ownQR { [weak self] data in
+                guard let self else { return }
+                self.loadingWizardQR = false
+                if let data, let image = NSImage(data: data) {
+                    self.ownQR = image
+                    self.ownQRData = data
+                }
+            }
+        }
+        if handshakeTicks % 5 == 0, friendSetup, !gameStarted, !theirShipsReady,
+           let opp = opponentMD5, opp != GameModel.builtInOpponentMD5 {
+            sendHandshake(myShipsReady ? "READY" : "CONNECT", to: opp)
+        }
+    }
+    private var handshakeTicks = 0
+    private var loadingWizardQR = false
+
+    /// A friend is connected: close the wizard and ask this player to set up ships.
+    func friendConnected(_ md5: String, name: String, tellThem: Bool) {
+        let md5 = md5.lowercased()
+        guard !md5.isEmpty, md5 != link.identity.lowercased() else { return }
+        soloPlay = false
+        if opponentMD5?.lowercased() != md5 {
+            opponentMD5 = md5
+            UserDefaults.standard.set(md5, forKey: "opponentMD5")
+            turnID = nil
+        }
+        awaitingFriendConnection = false
+        showNewGameWizard = false
+        if gameStarted && !friendSetup {
+            // Nothing to set up.
+        }
+        friendSetup = true
+        view = .mine
+        if tellThem { sendHandshake("CONNECT", to: md5) }
+        if myShipsReady { sendHandshake("READY", to: md5) }
+        status = friendSetupStatus
+        link.contacts { [weak self] list in self?.contacts = list }
+        beginFriendGameIfBothReady()
+        save()
+    }
+
+    func handleHandshake(_ kind: String, game: String?, senderID: String, sender: String) {
+        guard !senderID.isEmpty else { return }
+        let isCurrentOpponent = opponentMD5?.lowercased() == senderID
+        if awaitingFriendConnection {
+            guard senderID != GameModel.builtInOpponentMD5 else { return }
+            if let game, let mine = GameModel.gameID(myID: link.identity, opponentID: senderID), game != mine {
+                status = "Ignored a message for another game from \(sender)"
+                return
+            }
+            // Reply with CONNECT only if they may not know me yet; CONNECT gets a CONNECT back once.
+            friendConnected(senderID, name: sender, tellThem: false)
+        } else if friendSetup && isCurrentOpponent {
+            // Already connected.
+        } else if !isCurrentOpponent {
+            status = "Ignored a game message from \(sender), who is not the opponent"
+            return
+        } else if gameStarted {
+            return
+        } else {
+            friendSetup = true
+        }
+        if kind == "CONNECT" {
+            // Let the sender know I am here too (once per connection).
+            if !answeredConnect.contains(senderID) {
+                answeredConnect.insert(senderID)
+                sendHandshake("CONNECT", to: senderID)
+            }
+            if myShipsReady { sendHandshake("READY", to: senderID) }
+        } else if kind == "READY" {
+            theirShipsReady = true
+            if !answeredConnect.contains(senderID) {
+                answeredConnect.insert(senderID)
+                sendHandshake("CONNECT", to: senderID)
+            }
+        }
+        if !gameStarted { status = friendSetupStatus }
+        beginFriendGameIfBothReady()
+        save()
+    }
+    private var answeredConnect: Set<String> = []
+
+    /// "Ships ready": this player's ships are set up and locked. Play starts when the friend is ready too.
+    func shipsReady() {
+        let missing = ShipKind.allCases.filter { k in !ships.contains { $0.kind == k } }
+        guard missing.isEmpty else {
+            status = "Place all five ships before saying ready. Missing: " + missing.map { $0.title }.joined(separator: ", ") + "."
+            return
+        }
+        myShipsReady = true
+        showNewGameWizard = false
+        if let opp = opponentMD5, !soloPlay { sendHandshake("READY", to: opp) }
+        status = friendSetupStatus
+        beginFriendGameIfBothReady()
+        save()
+    }
+
+    func beginFriendGameIfBothReady() {
+        guard friendSetup, !gameStarted, myShipsReady, theirShipsReady else { return }
+        startGame()
+    }
+
     func applyMessage(senderID: String, sender: String, text: String) {
         if soloPlay { return }
         let parsed = GameModel.parseGameMessage(text)
         let tag: String?
         switch parsed {
-        case .incomingShot(let g, _), .result(let g, _, _): tag = g
+        case .incomingShot(let g, _), .result(let g, _, _), .handshake(let g, _): tag = g
         case .otherGame(let game):
             status = "Ignored a message for another game (\(game)) from \(sender)"
             return
@@ -755,13 +958,29 @@ final class GameModel: ObservableObject {
             status = "Message from \(sender): \(text)"
             return
         }
+        let from = senderID.lowercased()
+        if case .handshake(let g, let kind) = parsed {
+            // A CONNECT names the sender's pair, which differs from the current opponent's pair.
+            handleHandshake(kind, game: g, senderID: from, sender: sender)
+            return
+        }
         if let why = gameMismatch(tag) {
             status = "Ignored a message from \(sender): \(why)"
             return
         }
-        if let opp = opponentMD5?.lowercased(), !senderID.isEmpty, senderID.lowercased() != opp {
-            status = "Ignored a game message from \(sender), who is not the opponent"
-            return
+        if let opp = opponentMD5?.lowercased(), !from.isEmpty, from != opp {
+            // A friend who imported my QR and fired: accept them if I am waiting for a friend.
+            if awaitingFriendConnection, case .incomingShot = parsed, from != GameModel.builtInOpponentMD5 {
+                friendConnected(from, name: sender, tellThem: false)
+            } else {
+                status = "Ignored a game message from \(sender), who is not the opponent"
+                return
+            }
+        }
+        if friendSetup, !gameStarted, case .incomingShot = parsed {
+            // The friend fired, so they are ready. Start if I am ready too.
+            theirShipsReady = true
+            if myShipsReady { beginFriendGameIfBothReady() }
         }
         switch parsed {
         case .incomingShot(_, let cellText):
@@ -818,6 +1037,10 @@ final class GameModel: ObservableObject {
     /// Use the existing CLI Opponent account for one-person play, without sending through the relay.
     func playComputer() {
         soloPlay = true
+        awaitingFriendConnection = false
+        friendSetup = false
+        myShipsReady = false
+        theirShipsReady = false
         opponentMD5 = GameModel.builtInOpponentMD5
         UserDefaults.standard.set(opponentMD5, forKey: "opponentMD5")
         if computerShips.isEmpty { computerShips = randomFleet() }
@@ -1135,6 +1358,9 @@ final class GameModel: ObservableObject {
                     self.opponentMD5 = md5
                     UserDefaults.standard.set(md5, forKey: "opponentMD5")
                     self.beginTurnIfNeeded()
+                    if self.awaitingFriendConnection || (self.showNewGameWizard && self.newGameWizardStep == 1) {
+                        self.friendConnected(md5, name: list.first { $0.md5 == md5 }?.name ?? "your friend", tellThem: true)
+                    }
                 }
                 let name = list.first { $0.md5 == md5 }?.name ?? "contact"
                 self.qrStatus = "Added \(name) from the QR code."
@@ -1418,7 +1644,7 @@ struct ShipCellDrag: ViewModifier {
     let shipImages: [ShipKind: NSImage]
 
     func body(content: Content) -> some View {
-        if board == .mine, model.view == .mine, !model.gameStarted, let ship = model.ship(at: row, col: col) {
+        if board == .mine, model.view == .mine, !model.shipsLocked, let ship = model.ship(at: row, col: col) {
             content.onDrag {
                 // Remember which cell was grabbed so the drop keeps the grab point.
                 NSItemProvider(object: "move:\(ship.kind.rawValue):\(row - ship.row):\(col - ship.col)" as NSString)
@@ -1443,7 +1669,7 @@ struct ShipDropDelegate: DropDelegate {
     let cell: CGFloat
 
     func validateDrop(info: DropInfo) -> Bool {
-        board == .mine && model.view == .mine && !model.gameStarted
+        board == .mine && model.view == .mine && !model.shipsLocked
     }
 
     func performDrop(info: DropInfo) -> Bool {
@@ -1501,7 +1727,7 @@ struct ShipSidebar: View {
             Text("Your ships")
                 .font(.headline)
                 .foregroundStyle(.green)
-            Text(model.gameStarted ? "Game started: ships are locked." : "Drag a ship onto the board. Click a placed ship to rotate it.")
+            Text(model.shipsLocked ? (model.gameStarted ? "Game started: ships are locked." : "Ships ready: ships are locked.") : "Drag a ship onto the board. Click a placed ship to rotate it.")
                 .font(.caption)
                 .foregroundStyle(.green.opacity(0.8))
                 .fixedSize(horizontal: false, vertical: true)
@@ -1544,18 +1770,32 @@ struct ShipSidebar: View {
             }
             HStack(spacing: 6) {
                 Button(model.horizontal ? "New ships: across" : "New ships: down") { model.rotate() }
-                    .disabled(model.gameStarted)
+                    .disabled(model.shipsLocked)
             }
             Button("Random") { model.placeRandomFleet() }
                 .buttonStyle(GreenOutlineButton())
-                .disabled(model.gameStarted)
+                .disabled(model.shipsLocked)
                 .help("Place all five ships at random")
             Button("Remove selected") {
                 if let k = model.selectedShip { model.removeShip(k) }
             }
-            .disabled(model.gameStarted || model.selectedShip == nil || !model.ships.contains { $0.kind == model.selectedShip })
+.disabled(model.shipsLocked || model.selectedShip == nil || !model.ships.contains { $0.kind == model.selectedShip })
             if model.gameStarted {
                 Text("Started. Ships locked.")
+                    .font(.caption).bold()
+                    .foregroundStyle(.orange)
+            } else if model.friendSetup {
+                if model.myShipsReady {
+                    Text(model.theirShipsReady ? "Starting…" : "Ships locked. Waiting for friend.")
+                        .font(.caption).bold()
+                        .foregroundStyle(.orange)
+                } else {
+                    Button("Ships ready") { model.shipsReady() }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.green)
+                }
+            } else if model.awaitingFriendConnection {
+                Text("Waiting for friend to connect.")
                     .font(.caption).bold()
                     .foregroundStyle(.orange)
             } else {
@@ -1649,8 +1889,9 @@ struct GreenOutlineButton: ButtonStyle {
 struct ContentView: View {
     @StateObject private var model = GameModel()
     let videoURL: URL
-    let hitSprite: AnimatedSprite?
-    let missSprite: AnimatedSprite?
+    @ObservedObject var sprites: SpriteStore
+    var hitSprite: AnimatedSprite? { sprites.hitSprite }
+    var missSprite: AnimatedSprite? { sprites.missSprite }
     let shipImages: [ShipKind: NSImage]
 
     var body: some View {
@@ -1701,6 +1942,15 @@ struct ContentView: View {
                 }
                 if model.gameStarted {
                     Text("Game started").foregroundStyle(.orange).bold()
+                } else if model.friendSetup {
+                    if model.myShipsReady {
+                        Text(model.theirShipsReady ? "Starting…" : "Waiting for friend").foregroundStyle(.orange).bold()
+                    } else {
+                        Button("Ships ready") { model.shipsReady() }
+                            .buttonStyle(GreenOutlineButton())
+                    }
+                } else if model.awaitingFriendConnection {
+                    Text("Waiting for friend").foregroundStyle(.orange).bold()
                 } else {
                     Button("Start game") { model.startGame() }
                         .buttonStyle(GreenOutlineButton())
@@ -1993,13 +2243,23 @@ final class AnimatedSprite {
         guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
         let count = CGImageSourceGetCount(src)
         guard count > 0 else { return nil }
+        // Frames of the animated WebP stay lazily tied to the file, and every later draw
+        // (crop scan, blue recolor) decoded them again, ~14 s per pass on the main thread.
+        // Decode each frame once into a plain bitmap, in parallel, so later draws are cheap.
+        let decoded = UnsafeMutablePointer<CGImage?>.allocate(capacity: count)
+        decoded.initialize(repeating: nil, count: count)
+        DispatchQueue.concurrentPerform(iterations: count) { i in
+            guard let own = CGImageSourceCreateWithURL(url as CFURL, nil),
+                  let cg = CGImageSourceCreateImageAtIndex(own, i, nil) else { return }
+            decoded[i] = AnimatedSprite.rasterize(cg)
+        }
         var raw: [CGImage] = []
         raw.reserveCapacity(count)
         for i in 0..<count {
-            if let cg = CGImageSourceCreateImageAtIndex(src, i, nil) {
-                raw.append(cg)
-            }
+            if let cg = decoded[i] { raw.append(cg) }
         }
+        decoded.deinitialize(count: count)
+        decoded.deallocate()
         guard !raw.isEmpty else { return nil }
 
         let cropRect = cropToContent ? AnimatedSprite.contentCropRect(for: raw) : nil
@@ -2109,6 +2369,18 @@ final class AnimatedSprite {
         return CGRect(x: rx0, y: ry0, width: rw, height: rh)
     }
 
+    /// Copies an image into a bitmap of its own, so drawing it later does not decode the file again.
+    static func rasterize(_ cg: CGImage) -> CGImage {
+        let w = cg.width, h = cg.height
+        guard let ctx = CGContext(
+            data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return cg }
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return ctx.makeImage() ?? cg
+    }
+
     /// Recolors warm orange/red fire pixels into cool cyan/ocean-blue water splash pixels.
     private static func recolorBlue(_ cg: CGImage) -> CGImage? {
         let w = cg.width
@@ -2182,30 +2454,90 @@ struct AnimatedSpriteView: View {
     }
 }
 
-@main
-struct BattleshipRadarApp: App {
-    private let hitSprite: AnimatedSprite?
-    private let missSprite: AnimatedSprite?
+/// Loads the hit and miss animations in the background, so the window and QR appear right away.
+/// The processed frames are cached on disk (keyed by the fire.gif contents) and reused on later launches.
+final class SpriteStore: ObservableObject {
+    @Published var hitSprite: AnimatedSprite?
+    @Published var missSprite: AnimatedSprite?
 
     init() {
-        let fireURL = Bundle.main.url(forResource: "fire", withExtension: "gif")
-        let hit = (fireURL ?? Bundle.main.url(forResource: "hit", withExtension: "png"))
-            .flatMap { AnimatedSprite(url: $0, cropToContent: fireURL != nil, tintBlue: false) }
-        self.hitSprite = hit
-        if fireURL != nil, let hit {
-            self.missSprite = hit.tintedBlue()
-        } else {
-            self.missSprite = Bundle.main.url(forResource: "miss", withExtension: "png")
-                .flatMap { AnimatedSprite(url: $0, cropToContent: false, tintBlue: false) }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let (hit, miss) = SpriteStore.load()
+            DispatchQueue.main.async {
+                self?.hitSprite = hit
+                self?.missSprite = miss
+            }
         }
     }
+
+    private static var cacheRoot: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("BattleshipRadar/sprite-cache", isDirectory: true)
+    }
+
+    private static func writePNG(_ cg: CGImage, to url: URL) {
+        guard let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) else { return }
+        CGImageDestinationAddImage(dest, cg, nil)
+        CGImageDestinationFinalize(dest)
+    }
+
+    private static func readPNG(_ url: URL) -> CGImage? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        return CGImageSourceCreateImageAtIndex(src, 0, nil)
+    }
+
+    static func load() -> (AnimatedSprite?, AnimatedSprite?) {
+        let fireURL = Bundle.main.url(forResource: "fire", withExtension: "gif")
+        var cacheDir: URL?
+        if let fireURL, let data = try? Data(contentsOf: fireURL) {
+            var hash: UInt64 = 0xcbf29ce484222325
+            for b in data { hash = (hash ^ UInt64(b)) &* 0x100000001b3 }
+            cacheDir = cacheRoot.appendingPathComponent(String(format: "fire-%016llx-v1", hash), isDirectory: true)
+        }
+        if let dir = cacheDir,
+           let meta = NSDictionary(contentsOf: dir.appendingPathComponent("meta.plist")),
+           let count = meta["count"] as? Int, let duration = meta["duration"] as? Double, count > 0 {
+            var hit: [CGImage] = [], miss: [CGImage] = []
+            for i in 0..<count {
+                guard let h = readPNG(dir.appendingPathComponent("hit-\(i).png")),
+                      let m = readPNG(dir.appendingPathComponent("miss-\(i).png")) else { break }
+                hit.append(h); miss.append(m)
+            }
+            if hit.count == count {
+                return (AnimatedSprite(frames: hit, frameDuration: duration), AnimatedSprite(frames: miss, frameDuration: duration))
+            }
+        }
+        let hit = (fireURL ?? Bundle.main.url(forResource: "hit", withExtension: "png"))
+            .flatMap { AnimatedSprite(url: $0, cropToContent: fireURL != nil, tintBlue: false) }
+        let miss: AnimatedSprite?
+        if fireURL != nil, let hit {
+            miss = hit.tintedBlue()
+        } else {
+            miss = Bundle.main.url(forResource: "miss", withExtension: "png")
+                .flatMap { AnimatedSprite(url: $0, cropToContent: false, tintBlue: false) }
+        }
+        if let dir = cacheDir, let hit, let miss, hit.frames.count == miss.frames.count {
+            let fm = FileManager.default
+            try? fm.removeItem(at: dir)
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            for (i, cg) in hit.frames.enumerated() { writePNG(cg, to: dir.appendingPathComponent("hit-\(i).png")) }
+            for (i, cg) in miss.frames.enumerated() { writePNG(cg, to: dir.appendingPathComponent("miss-\(i).png")) }
+            (["count": hit.frames.count, "duration": hit.frameDuration] as NSDictionary)
+                .write(to: dir.appendingPathComponent("meta.plist"), atomically: true)
+        }
+        return (hit, miss)
+    }
+}
+
+@main
+struct BattleshipRadarApp: App {
+    @StateObject private var sprites = SpriteStore()
 
     var body: some Scene {
         Window("Battleship Radar", id: "main") {
             ContentView(
                 videoURL: Bundle.main.url(forResource: "battleship_radar", withExtension: "mp4")!,
-                hitSprite: hitSprite,
-                missSprite: missSprite,
+                sprites: sprites,
                 shipImages: Dictionary(uniqueKeysWithValues: ShipKind.allCases.compactMap { kind in
                     Bundle.main.url(forResource: kind.imageName, withExtension: "png")
                         .flatMap { NSImage(contentsOf: $0) }
