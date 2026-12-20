@@ -5,6 +5,19 @@ import Foundation
 final class ShortMessageLink {
     private var client: OpaquePointer?
     private(set) var status = "shortMessage not started"
+    private let logLock = NSLock()
+    private var logLines: [String] = ["Waiting to start shortMessage."]
+    var startupLog: [String] {
+        logLock.lock()
+        defer { logLock.unlock() }
+        return logLines
+    }
+    private func note(_ line: String) {
+        logLock.lock()
+        logLines.append(line)
+        logLock.unlock()
+        status = line
+    }
     private(set) var identity = ""
     private let queue = DispatchQueue(label: "battleship.shortmessage")
     private var listening = false
@@ -38,12 +51,15 @@ final class ShortMessageLink {
         let live = dir.appendingPathComponent("identity.json")
         let backup = backupDir.appendingPathComponent("identity.json")
         if fm.fileExists(atPath: live.path) {
-            if identityMD5(at: live) == expectedMD5 { return nil }
-            // Live file is unreadable or a different account: do not overwrite it and do not register.
-            return "identity.json is not the saved account \(expectedMD5.prefix(8)); left unchanged"
+            // Keep whatever account this computer already has. Another computer, such as
+            // a son's Mac, has its own identity and must still be able to start shortMessage.
+            if identityMD5(at: live) != nil { return nil }
+            return "identity.json is unreadable; left unchanged"
         }
+        // No live identity. Restore this app's saved account only when the backup is that account.
+        // Otherwise let shortMessage create an identity for this computer.
         guard fm.fileExists(atPath: backup.path), identityMD5(at: backup) == expectedMD5 else {
-            return "identity.json is missing and no valid backup exists; no new key was made"
+            return nil
         }
         do {
             try fm.copyItem(at: backup, to: live)
@@ -71,39 +87,53 @@ final class ShortMessageLink {
         queue.async { [weak self] in
             guard let self else { return }
             let dir = ShortMessageLink.identityDir
+            self.note("Starting shortMessage.")
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let live = dir.appendingPathComponent("identity.json")
+            if FileManager.default.fileExists(atPath: live.path) {
+                self.note("Found this computer's identity. Loading it.")
+            } else {
+                self.note("No identity file yet. Checking for a backup, otherwise creating a key.")
+            }
             // Keep the account (QR) identity forever: restore it from the backup if the
             // live file is gone, and never let the library generate a replacement key.
             if let problem = ShortMessageLink.preserveIdentity(dir: dir) {
-                DispatchQueue.main.async { self.status = "shortMessage identity kept: \(problem)" }
+                self.note("shortMessage identity kept: \(problem)")
                 return
             }
             var created: Int32 = 0
             var handle: OpaquePointer?
+            self.note("Opening shortMessage. Creating a key only if this computer has none.")
+            let startedAt = Date()
             let rc = dir.path.withCString { path in
                 "Battleship Radar".withCString { name in
                     sm_register(path, name, 1, &handle, &created)
                 }
             }
             guard rc == 0, let handle else {
-                DispatchQueue.main.async { self.status = "shortMessage could not start (\(rc))" }
+                self.note("shortMessage could not start (\(rc))")
                 return
             }
             self.client = handle
             let md5 = String(cString: sm_md5(handle))
-            if created == 1 || md5 != ShortMessageLink.expectedMD5 {
-                // Should not happen because preserveIdentity ran first. Do not adopt a different key.
+            // On the computer that owns the saved account, refuse a newly created or different key.
+            // Another computer may use its own identity, or create one if it has none.
+            let backupMD5 = ShortMessageLink.identityMD5(at: ShortMessageLink.backupDir.appendingPathComponent("identity.json"))
+            let ownsSavedAccount = md5 == ShortMessageLink.expectedMD5 || backupMD5 == ShortMessageLink.expectedMD5
+            if ownsSavedAccount && (created == 1 || md5 != ShortMessageLink.expectedMD5) {
                 sm_close(handle)
                 self.client = nil
-                DispatchQueue.main.async { self.status = "shortMessage identity changed unexpectedly; not used" }
+                self.note("shortMessage identity changed unexpectedly; not used")
                 return
             }
             ShortMessageLink.refreshBackup(dir: dir)
+            let elapsed = Date().timeIntervalSince(startedAt)
+            let ready = created == 1
+                ? String(format: "shortMessage ready, new identity %@. Key created in %.2f seconds.", String(md5.prefix(8)), elapsed)
+                : String(format: "shortMessage ready, identity %@. Loaded in %.2f seconds.", String(md5.prefix(8)), elapsed)
+            self.note(ready)
             DispatchQueue.main.async {
                 self.identity = md5
-                self.status = created == 1
-                    ? "shortMessage ready, new identity \(md5.prefix(8))"
-                    : "shortMessage ready, identity \(md5.prefix(8))"
             }
             self.listen(handle, onMessage: onMessage)
         }

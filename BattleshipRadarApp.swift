@@ -117,6 +117,8 @@ final class GameModel: ObservableObject {
     @Published var enemyShips: [String: EnemyShipState] = [:]
     @Published var status = "My view: pick a ship on the left, then click a square to place it."
     @Published var linkStatus = "shortMessage starting…"
+    @Published var startupLog = ["Waiting to start shortMessage."]
+    var shortMessageReady: Bool { linkStatus.hasPrefix("shortMessage ready") }
     @Published var contacts: [(md5: String, name: String)] = []
     @Published var opponentMD5: String? = UserDefaults.standard.string(forKey: "opponentMD5")
     /// One-person play against the built-in CLI Opponent login. Shots stay inside the app.
@@ -221,10 +223,14 @@ final class GameModel: ObservableObject {
                 self?.applyMessage(senderID: senderID, sender: sender, text: text)
             }
         }
-        Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+        Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
             guard let self else { return }
             if self.linkStatus != self.link.status {
                 self.linkStatus = self.link.status
+            }
+            let log = self.link.startupLog
+            if self.startupLog != log {
+                self.startupLog = log
             }
             self.beginTurnIfNeeded()
             self.handshakeTick()
@@ -1315,6 +1321,10 @@ final class GameModel: ObservableObject {
     }
 
     func importQR() {
+        guard shortMessageReady else {
+            qrStatus = "shortMessage is not ready yet. Import waits until it is ready."
+            return
+        }
         let panel = NSOpenPanel()
         panel.title = "Import the other person's shortMessage QR code"
         panel.allowedContentTypes = [.png, .jpeg, .heic, .tiff, .gif, .bmp, .image]
@@ -1326,6 +1336,10 @@ final class GameModel: ObservableObject {
     }
 
     func importQR(from url: URL) {
+        guard shortMessageReady else {
+            qrStatus = "shortMessage is not ready yet. Import waits until it is ready."
+            return
+        }
         guard let image = NSImage(contentsOf: url),
               let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
             qrStatus = "Could not open \(url.lastPathComponent) as an image."
@@ -1886,6 +1900,51 @@ struct GreenOutlineButton: ButtonStyle {
     }
 }
 
+
+private struct StartupModal: View {
+    let lines: [String]
+    let status: String
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.82)
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Starting shortMessage")
+                    .font(.largeTitle).bold()
+                    .foregroundStyle(.green)
+                Text("Import stays off until this is ready. Loading an existing identity, or creating a key on an M1, should be quick.")
+                    .font(.title3)
+                    .foregroundStyle(.white)
+                    .fixedSize(horizontal: false, vertical: true)
+                ProgressView()
+                    .progressViewStyle(.linear)
+                    .tint(.green)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                            Text(line)
+                                .font(.system(size: 16, design: .monospaced))
+                                .foregroundStyle(.green)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }
+                .frame(maxHeight: 220)
+                Text(status)
+                    .font(.headline)
+                    .foregroundStyle(.yellow)
+            }
+            .padding(28)
+            .frame(maxWidth: 640)
+            .background(Color(white: 0.08))
+            .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.green, lineWidth: 2))
+            .clipShape(RoundedRectangle(cornerRadius: 16))
+            .padding(40)
+        }
+        .ignoresSafeArea()
+    }
+}
+
 struct ContentView: View {
     @StateObject private var model = GameModel()
     let videoURL: URL
@@ -1959,6 +2018,7 @@ struct ContentView: View {
                     .buttonStyle(GreenOutlineButton())
                 Button("Import QR…") { model.importQR() }
                     .buttonStyle(GreenOutlineButton())
+                    .disabled(!model.shortMessageReady)
                 Button("My QR") { model.showMyQR() }
                     .buttonStyle(GreenOutlineButton())
             }
@@ -2092,6 +2152,12 @@ struct ContentView: View {
                 }
             }
         }
+
+        .overlay {
+            if !model.shortMessageReady {
+                StartupModal(lines: model.startupLog, status: model.linkStatus)
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .battleshipNewGame)) { _ in
             model.newGame()
         }
@@ -2155,6 +2221,7 @@ struct ContentView: View {
                                     .frame(width: 220, height: 220)
                             }
                             Button("Import friend's image…") { model.importQR() }
+                                .disabled(!model.shortMessageReady)
                         }
                     }
                     if !model.qrStatus.isEmpty {
@@ -2166,6 +2233,11 @@ struct ContentView: View {
             }
             .padding(24)
             .frame(minWidth: 420)
+            .overlay {
+                if !model.shortMessageReady {
+                    StartupModal(lines: model.startupLog, status: model.linkStatus)
+                }
+            }
         }
         .sheet(isPresented: $model.showOwnQR) {
             VStack(spacing: 10) {
