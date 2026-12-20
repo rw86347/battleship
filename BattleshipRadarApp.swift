@@ -121,6 +121,9 @@ final class GameModel: ObservableObject {
     @Published var opponentMD5: String? = UserDefaults.standard.string(forKey: "opponentMD5")
     /// One-person play against the built-in CLI Opponent login. Shots stay inside the app.
     @Published var soloPlay = false
+    @Published var showNewGameWizard = false
+    /// 0 chooses computer or friend. 1 shows the friend QR PNG.
+    @Published var newGameWizardStep = 0
     /// The computer opponent's hidden fleet. Not drawn until a ship is sunk.
     var computerShips: [PlacedShip] = []
     static let builtInOpponentMD5 = "fdbe74c7fd0fe3e21fe4db9411055b72"
@@ -312,6 +315,60 @@ final class GameModel: ObservableObject {
         if enemyFleetSunk { return "You won" }
         if myFleetSunk { return "They won" }
         return nil
+    }
+
+    /// Start over: clear the shots and unlock the ships so they can be placed again.
+    func newGame() {
+        myMarks = [:]
+        theirMarks = [:]
+        pendingShotCell = nil
+        queuedShotCell = nil
+        enemyShips = [:]
+        gameStarted = false
+        turnID = nil
+        view = .mine
+        selectedShip = ships.isEmpty ? .carrier : nil
+        if soloPlay {
+            computerShips = randomFleet()
+        }
+        status = "New game. Choose the computer or a friend."
+        newGameWizardStep = 0
+        showNewGameWizard = true
+        save()
+    }
+
+    func chooseComputerForNewGame() {
+        showNewGameWizard = false
+        playComputer()
+    }
+
+    func chooseFriendForNewGame() {
+        soloPlay = false
+        newGameWizardStep = 1
+        status = "New game against a friend. Export your QR PNG and send it to them."
+        showMyQR()
+        showOwnQR = false
+        save()
+    }
+
+    func exportQRPNG() {
+        guard let data = ownQRData else {
+            qrStatus = "The QR is not ready yet."
+            return
+        }
+        let panel = NSSavePanel()
+        panel.title = "Export QR PNG"
+        panel.nameFieldStringValue = "Battleship Radar QR.png"
+        panel.allowedContentTypes = [.png]
+        panel.canCreateDirectories = true
+        NSApp.activate(ignoringOtherApps: true)
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try data.write(to: url, options: .atomic)
+            qrStatus = "Exported \(url.lastPathComponent)."
+        } catch {
+            qrStatus = "Could not export the QR: \(error.localizedDescription)"
+        }
     }
 
     func isSunk(_ ship: PlacedShip) -> Bool {
@@ -1758,22 +1815,41 @@ struct ContentView: View {
         .background(Color.black)
         .overlay {
             if let message = model.endMessage {
-                Text(message)
-                    .font(.system(size: 84, weight: .heavy))
-                    .foregroundStyle(message == "You won" ? Color.green : Color.red)
-                    .padding(.horizontal, 42)
-                    .padding(.vertical, 24)
-                    .background(Color.black.opacity(0.86))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 18)
-                            .stroke(message == "You won" ? Color.green : Color.red, lineWidth: 5)
-                    )
-                    .allowsHitTesting(false)
+                VStack(spacing: 18) {
+                    Text(message)
+                        .font(.system(size: 84, weight: .heavy))
+                        .foregroundStyle(message == "You won" ? Color.green : Color.red)
+                        .padding(.horizontal, 42)
+                        .padding(.vertical, 24)
+                        .background(Color.black.opacity(0.86))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 18)
+                                .stroke(message == "You won" ? Color.green : Color.red, lineWidth: 5)
+                        )
+                    Text("New game")
+                        .font(.system(size: 28, weight: .bold))
+                        .foregroundStyle(Color.black)
+                        .padding(.horizontal, 28)
+                        .padding(.vertical, 10)
+                        .background(Color.green)
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                        .contentShape(Rectangle())
+                        .onTapGesture { model.newGame() }
+                }
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .battleshipNewGame)) { _ in
+            model.newGame()
         }
         .onAppear {
             model.startLink()
             fitWindowToScreen()
+            DispatchQueue.main.async {
+                let gameWindows = NSApp.windows.filter { $0.title == "Battleship Radar" }
+                for extra in gameWindows.dropFirst() {
+                    extra.close()
+                }
+            }
             // Local testing only: BATTLESHIP_IMPORT_QR=/path/to/qr.png imports that QR on launch.
             if let path = ProcessInfo.processInfo.environment["BATTLESHIP_IMPORT_QR"] {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 3) { model.importQR(from: URL(fileURLWithPath: path)) }
@@ -1781,6 +1857,42 @@ struct ContentView: View {
             if ProcessInfo.processInfo.environment["BATTLESHIP_SHOW_QR"] != nil {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 3) { model.showMyQR() }
             }
+        }
+        .sheet(isPresented: $model.showNewGameWizard) {
+            VStack(spacing: 16) {
+                if model.newGameWizardStep == 0 {
+                    Text("New game").font(.largeTitle).bold()
+                    Text("Play the computer, or a friend.")
+                    HStack(spacing: 16) {
+                        Button("Play computer") { model.chooseComputerForNewGame() }
+                            .keyboardShortcut(.defaultAction)
+                        Button("Friend") { model.chooseFriendForNewGame() }
+                    }
+                } else {
+                    Text("Play a friend").font(.largeTitle).bold()
+                    Text("Export this PNG and send it to your friend so they can add you.")
+                        .font(.caption)
+                    if let qr = model.ownQR {
+                        Image(nsImage: qr)
+                            .interpolation(.none)
+                            .resizable()
+                            .frame(width: 280, height: 280)
+                    } else {
+                        Text(model.qrStatus.isEmpty ? "Making the QR…" : model.qrStatus)
+                    }
+                    if !model.qrStatus.isEmpty {
+                        Text(model.qrStatus).font(.caption)
+                    }
+                    HStack(spacing: 16) {
+                        Button("Export PNG…") { model.exportQRPNG() }
+                        Button("Import QR…") { model.importQR() }
+                        Button("Done") { model.showNewGameWizard = false }
+                            .keyboardShortcut(.defaultAction)
+                    }
+                }
+            }
+            .padding(24)
+            .frame(minWidth: 420)
         }
         .sheet(isPresented: $model.showOwnQR) {
             VStack(spacing: 10) {
@@ -2066,7 +2178,7 @@ struct BattleshipRadarApp: App {
     }
 
     var body: some Scene {
-        WindowGroup("Battleship Radar") {
+        Window("Battleship Radar", id: "main") {
             ContentView(
                 videoURL: Bundle.main.url(forResource: "battleship_radar", withExtension: "mp4")!,
                 hitSprite: hitSprite,
@@ -2080,5 +2192,17 @@ struct BattleshipRadarApp: App {
             .frame(minWidth: 760, minHeight: 500)
         }
         .defaultSize(width: 1040, height: 730)
+        .commands {
+            CommandGroup(replacing: .newItem) {
+                Button("New Game") {
+                    NotificationCenter.default.post(name: .battleshipNewGame, object: nil)
+                }
+                .keyboardShortcut("n", modifiers: .command)
+            }
+        }
     }
+}
+
+extension Notification.Name {
+    static let battleshipNewGame = Notification.Name("BattleshipRadarNewGame")
 }
