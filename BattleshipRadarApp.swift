@@ -124,6 +124,8 @@ final class GameModel: ObservableObject {
     @Published var showNewGameWizard = false
     /// 0 chooses computer or friend. 1 shows the friend QR PNG.
     @Published var newGameWizardStep = 0
+    /// Image imported from a friend during the new-game wizard.
+    @Published var friendQRImage: NSImage?
     /// The computer opponent's hidden fleet. Not drawn until a ship is sunk.
     var computerShips: [PlacedShip] = []
     static let builtInOpponentMD5 = "fdbe74c7fd0fe3e21fe4db9411055b72"
@@ -345,7 +347,8 @@ final class GameModel: ObservableObject {
     func chooseFriendForNewGame() {
         soloPlay = false
         newGameWizardStep = 1
-        status = "New game against a friend. Export your QR PNG and send it to them."
+        friendQRImage = nil
+        status = "New game against a friend. Export your QR PNG, or import the image your friend sent."
         showMyQR()
         showOwnQR = false
         save()
@@ -1105,6 +1108,7 @@ final class GameModel: ObservableObject {
             qrStatus = "Could not open \(url.lastPathComponent) as an image."
             return
         }
+        friendQRImage = image
         let request = VNDetectBarcodesRequest()
         request.symbologies = [.qr]
         do {
@@ -1870,25 +1874,44 @@ struct ContentView: View {
                     }
                 } else {
                     Text("Play a friend").font(.largeTitle).bold()
-                    Text("Export this PNG and send it to your friend so they can add you.")
+                    Text("Either way works: export your PNG for your friend, or import the image your friend sent.")
                         .font(.caption)
-                    if let qr = model.ownQR {
-                        Image(nsImage: qr)
-                            .interpolation(.none)
-                            .resizable()
-                            .frame(width: 280, height: 280)
-                    } else {
-                        Text(model.qrStatus.isEmpty ? "Making the QR…" : model.qrStatus)
+                        .multilineTextAlignment(.center)
+                    HStack(alignment: .top, spacing: 18) {
+                        VStack(spacing: 8) {
+                            Text("Your QR").font(.headline)
+                            if let qr = model.ownQR {
+                                Image(nsImage: qr)
+                                    .interpolation(.none)
+                                    .resizable()
+                                    .frame(width: 220, height: 220)
+                            } else {
+                                Text(model.qrStatus.isEmpty ? "Making the QR…" : model.qrStatus)
+                                    .frame(width: 220, height: 220)
+                            }
+                            Button("Export PNG…") { model.exportQRPNG() }
+                        }
+                        VStack(spacing: 8) {
+                            Text("Friend's image").font(.headline)
+                            if let friend = model.friendQRImage {
+                                Image(nsImage: friend)
+                                    .interpolation(.none)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(width: 220, height: 220)
+                            } else {
+                                Text("No image imported yet.")
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 220, height: 220)
+                            }
+                            Button("Import friend's image…") { model.importQR() }
+                        }
                     }
                     if !model.qrStatus.isEmpty {
                         Text(model.qrStatus).font(.caption)
                     }
-                    HStack(spacing: 16) {
-                        Button("Export PNG…") { model.exportQRPNG() }
-                        Button("Import QR…") { model.importQR() }
-                        Button("Done") { model.showNewGameWizard = false }
-                            .keyboardShortcut(.defaultAction)
-                    }
+                    Button("Done") { model.showNewGameWizard = false }
+                        .keyboardShortcut(.defaultAction)
                 }
             }
             .padding(24)
