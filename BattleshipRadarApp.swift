@@ -122,6 +122,14 @@ final class GameModel: ObservableObject {
     @Published var startupLog = ["Waiting to start shortMessage."]
     var shortMessageReady: Bool { linkStatus.hasPrefix("shortMessage ready") }
     @Published var contacts: [(md5: String, name: String)] = []
+    /// This player's own name, sent to friends so they know who they are playing against.
+    @Published var myName: String = UserDefaults.standard.string(forKey: "myPlayerName") ?? ""
+    /// Names friends told us about themselves, by account id (learned from NAME messages).
+    @Published var friendNames: [String: String] = (UserDefaults.standard.dictionary(forKey: "friendNames") as? [String: String]) ?? [:]
+    /// Names this player gave friends on this computer, by account id. These win over the name a friend sent.
+    @Published var friendNicknames: [String: String] = (UserDefaults.standard.dictionary(forKey: "friendNicknames") as? [String: String]) ?? [:]
+    /// Text in the "Friend's name" field.
+    @Published var friendNameDraft = ""
     @Published var opponentMD5: String? = UserDefaults.standard.string(forKey: "opponentMD5")
     /// One-person play against the built-in CLI Opponent login. Shots stay inside the app.
     @Published var soloPlay = false
@@ -468,7 +476,7 @@ final class GameModel: ObservableObject {
                 let id = c.md5.lowercased()
                 return !id.isEmpty && id != GameModel.builtInOpponentMD5 && id != mine
             }
-            .sorted { ($0.name.isEmpty ? $0.md5 : $0.name).localizedCaseInsensitiveCompare($1.name.isEmpty ? $1.md5 : $1.name) == .orderedAscending }
+            .sorted { friendDisplayName($0.md5).localizedCaseInsensitiveCompare(friendDisplayName($1.md5)) == .orderedAscending }
     }
 
     /// A past friend was picked in the new-game wizard: connect using the saved contact, no QR needed.
@@ -479,9 +487,8 @@ final class GameModel: ObservableObject {
             return
         }
         guard knownFriends.contains(where: { $0.md5.lowercased() == md5 }) else { return }
-        let name = contacts.first { $0.md5.lowercased() == md5 }?.name ?? ""
         qrStatus = ""
-        friendConnected(md5, name: name.isEmpty ? "your friend" : name, tellThem: true)
+        friendConnected(md5, name: friendDisplayName(md5), tellThem: true)
     }
 
     func exportQRPNG() {
@@ -855,6 +862,50 @@ final class GameModel: ObservableObject {
         return parts.allSatisfy { $0.count == 32 && $0.allSatisfy { c in c.isHexDigit } }
     }
 
+    /// "<game id> NAME <percent-encoded name>": the sender's own name. Case is kept.
+    /// Older builds see this as not a game message and show it as "Message from ..." in the status line.
+    static func parseNameMessage(_ text: String) -> (game: String, name: String)? {
+        let parts = text.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true).map(String.init)
+        guard parts.count == 3, isGameID(parts[0]), parts[1].uppercased() == "NAME" else { return nil }
+        let name = cleanName(parts[2].removingPercentEncoding ?? parts[2])
+        guard !name.isEmpty else { return nil }
+        return (parts[0].lowercased(), name)
+    }
+
+    static func outgoingName(gameID: String, name: String) -> String {
+        let allowed = CharacterSet.alphanumerics
+        let encoded = name.addingPercentEncoding(withAllowedCharacters: allowed) ?? name
+        return "\(gameID) NAME \(encoded)"
+    }
+
+    /// Trim and limit a player's name; drop control characters.
+    static func cleanName(_ raw: String) -> String {
+        let filtered = String(raw.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) && !CharacterSet.newlines.contains($0) })
+        return String(filtered.trimmingCharacters(in: .whitespacesAndNewlines).prefix(40))
+    }
+
+    /// "<game id> BEAT <turn|-> <coin|-> <ready 0|1> <started 0|1> <pending shot|-> <last answer|->"
+    /// Periodic heartbeat. Older builds see it as not a game message.
+    struct Heartbeat: Equatable {
+        var game: String
+        var turn: String?
+        var coin: String?
+        var ready: Bool
+        var started: Bool
+        var pending: String?
+        var answer: String?
+    }
+
+    static func parseHeartbeat(_ text: String) -> Heartbeat? {
+        let parts = text.trimmingCharacters(in: .whitespacesAndNewlines).uppercased().split(separator: " ").map(String.init)
+        guard parts.count == 8, isGameID(parts[0]), parts[1] == "BEAT" else { return nil }
+        func id(_ t: String) -> String? { t.count == 32 && t.allSatisfy { $0.isHexDigit } ? t.lowercased() : nil }
+        func cell(_ t: String) -> String? { t == "-" ? nil : t }
+        return Heartbeat(game: parts[0].lowercased(), turn: id(parts[2]), coin: id(parts[3]),
+                         ready: parts[4] == "1", started: parts[5] == "1",
+                         pending: cell(parts[6]), answer: cell(parts[7]))
+    }
+
     static func parseGameMessage(_ text: String) -> IncomingGameMessage {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("{"), let data = trimmed.data(using: .utf8),
@@ -982,6 +1033,11 @@ final class GameModel: ObservableObject {
             // Keep the toss that was already agreed.
             return
         }
+        if coinFirstID == first, turnID != nil {
+            // A repeated toss (resend or heartbeat). Keep the turn as it is now;
+            // resetting it to the first shooter would make both sides wait.
+            return
+        }
         coinFirstID = first
         turnID = first
         if isMyTurn {
@@ -1017,13 +1073,19 @@ final class GameModel: ObservableObject {
     }
 
     var friendSetupStatus: String {
+        let who: String? = {
+            guard let opp = opponentMD5?.lowercased(), opp != GameModel.builtInOpponentMD5 else { return nil }
+            if let n = friendNames[opp], !n.isEmpty { return n }
+            return nil
+        }()
+        let friend = who ?? "your friend"
         if myShipsReady && !theirShipsReady {
-            return "Your ships are ready and locked. Waiting for your friend to finish setting up ships."
+            return "Your ships are ready and locked. Waiting for \(friend) to finish setting up ships."
         }
         if theirShipsReady && !myShipsReady {
-            return "Your friend is ready. Set up your ships, then press Ships ready."
+            return "\(who ?? "Your friend") is ready. Set up your ships, then press Ships ready."
         }
-        return "Friend connected. Set up your ships, then press Ships ready. Play starts when you both are ready."
+        return "\(who.map { "Connected to \($0)" } ?? "Friend connected"). Set up your ships, then press Ships ready. Play starts when you both are ready."
     }
 
     private func sendHandshake(_ kind: String, to md5: String) {
@@ -1069,9 +1131,214 @@ final class GameModel: ObservableObject {
             sendGameText(to: opp, text: "\(gid) FIRST \(coin)") { _, _ in }
         }
         if handshakeTicks % 50 == 0 { resendMySunkShipsIfNeeded() }
+        if handshakeTicks % 10 == 0 { sendMyNameIfNeeded() }
+        if handshakeTicks % 15 == 0 {
+            sendHeartbeatIfNeeded()
+            // Also correct locally, so a turn that drifted is fixed even if no heartbeat arrives.
+            if pendingShotCell == nil { correctTurnFromShots() }
+        }
     }
     private var handshakeTicks = 0
     private var loadingWizardQR = false
+
+    // MARK: heartbeat
+
+    /// The last HIT/MISS answer I sent for a shot at my ships, like "MISSC4", so a friend who missed it can recover it.
+    var lastAnswerSent: String?
+
+    func heartbeatText() -> String? {
+        guard let gid = gameID else { return nil }
+        let turn = turnID ?? "-"
+        let coin = coinFirstID ?? "-"
+        let ready = (myShipsReady || gameStarted) ? "1" : "0"
+        let started = gameStarted ? "1" : "0"
+        let pending = pendingShotCell?.uppercased() ?? "-"
+        let answer = lastAnswerSent ?? "-"
+        return "\(gid) BEAT \(turn) \(coin) \(ready) \(started) \(pending) \(answer)"
+    }
+
+    func sendHeartbeatIfNeeded() {
+        guard !soloPlay, friendSetup || awaitingFriendConnection || gameStarted,
+              let opp = opponentMD5?.lowercased(), opp != GameModel.builtInOpponentMD5,
+              opp != link.identity.lowercased(), let text = heartbeatText() else { return }
+        sendGameText(to: opp, text: text) { _, _ in }
+    }
+
+    /// Whose turn it is, worked out from the coin toss and the shots recorded on this computer.
+    /// One shot per turn: the first shooter has fired as many shots as they have received; the other has received one more.
+    func expectedTurnFromShots() -> String? {
+        guard friendSetup, !soloPlay, gameStarted, let coin = coinFirstID, let gid = gameID else { return nil }
+        let me = link.identity.lowercased()
+        guard let opp = gid.split(separator: "-").map(String.init).first(where: { $0 != me }) else { return nil }
+        let fired = theirMarks.count
+        let received = myMarks.count
+        let mine: Bool
+        if coin == me {
+            mine = fired <= received
+        } else {
+            mine = received > fired
+        }
+        return mine ? me : opp
+    }
+
+    func receiveHeartbeat(_ beat: GameModel.Heartbeat, senderID: String) {
+        guard !soloPlay, !senderID.isEmpty, senderID != link.identity.lowercased(),
+              senderID != GameModel.builtInOpponentMD5 else { return }
+        guard let mine = GameModel.gameID(myID: link.identity, opponentID: senderID), mine == beat.game else { return }
+        let isCurrent = opponentMD5?.lowercased() == senderID
+        guard isCurrent || awaitingFriendConnection else { return }
+        if !isCurrent { return }
+
+        // Readiness: the friend says they are ready (or already started).
+        if (beat.ready || beat.started), !theirShipsReady, friendSetup || awaitingFriendConnection {
+            if awaitingFriendConnection {
+                friendConnected(senderID, name: friendDisplayName(senderID), tellThem: false)
+            }
+            theirShipsReady = true
+            if !gameStarted { status = friendSetupStatus }
+            beginFriendGameIfBothReady()
+            save()
+        }
+        // The friend started, so both were ready.
+        if beat.started, !gameStarted, friendSetup, myShipsReady {
+            theirShipsReady = true
+            beginFriendGameIfBothReady()
+        }
+        guard gameStarted else { return }
+
+        // Coin toss missed: take the friend's toss.
+        if coinFirstID == nil, let coin = beat.coin {
+            applyCoin(coin, announce: false)
+        }
+
+        // My shot whose result never arrived: the friend's last answer may be that result.
+        if let pending = pendingShotCell?.uppercased(), let answer = beat.answer,
+           answer.hasPrefix("HIT") || answer.hasPrefix("MISS") {
+            let hit = answer.hasPrefix("HIT")
+            let cell = String(answer.dropFirst(hit ? 3 : 4))
+            if cell == pending {
+                applyMessage(senderID: senderID, sender: friendDisplayName(senderID), text: "\(beat.game) \(hit ? "HIT" : "MISS") \(cell)")
+            }
+        }
+
+        // The friend's shot that never arrived here, or whose answer never reached the friend.
+        if let pending = beat.pending, pendingShotCell == nil, let cell = parseCell(pending) {
+            let k = key(row: cell.row, col: cell.col)
+            if myMarks[k] == nil {
+                applyMessage(senderID: senderID, sender: friendDisplayName(senderID), text: "\(beat.game) SHOT \(pending)")
+            } else if let opp = opponentMD5, let gid = gameID {
+                // Already answered: send the answer again in case it was lost.
+                let hit = myMarks[k] == .hit
+                sendGameText(to: opp, text: GameModel.outgoingResult(gameID: gid, hit: hit, cell: pending)) { _, _ in }
+            }
+        }
+
+        // Neither side is waiting on a shot result: agree on the turn from the recorded shots.
+        if pendingShotCell == nil, beat.pending == nil { correctTurnFromShots() }
+    }
+
+    /// Put the turn where the coin toss and the recorded shots say it is.
+    func correctTurnFromShots() {
+        guard pendingShotCell == nil, let expected = expectedTurnFromShots(), turnID != expected else { return }
+        let wasMine = isMyTurn
+        turnID = expected
+        if isMyTurn && !wasMine {
+            view = .theirs
+            status = "Your turn."
+        } else if !isMyTurn && wasMine {
+            status = "Their turn."
+        }
+        save()
+        fireQueuedShotIfReady()
+    }
+
+    // MARK: player names
+
+    /// Save this player's own name and tell the current friend, if any.
+    func setMyName(_ raw: String) {
+        let name = GameModel.cleanName(raw)
+        myName = name
+        UserDefaults.standard.set(name, forKey: "myPlayerName")
+        sentNameTo = nil
+        sendMyNameIfNeeded(force: true)
+    }
+
+    /// The name to show for a friend: the name they told us, else their contact name unless it is
+    /// just the app name "Battleship Radar", else a short id.
+    func friendDisplayName(_ md5: String) -> String {
+        let id = md5.lowercased()
+        if id == GameModel.builtInOpponentMD5 { return "CLI Opponent" }
+        if let n = friendNicknames[id], !n.isEmpty { return n }
+        if let n = friendNames[id], !n.isEmpty { return n }
+        let contact = contacts.first { $0.md5.lowercased() == id }?.name ?? ""
+        if !contact.isEmpty && contact != "Battleship Radar" { return contact }
+        return id.isEmpty ? "your friend" : "Friend " + String(id.prefix(6))
+    }
+
+    /// The friend whose name can be edited now: the opponent, if it is a real friend.
+    var editableFriendID: String? {
+        guard !soloPlay, let opp = opponentMD5?.lowercased(), !opp.isEmpty,
+              opp != GameModel.builtInOpponentMD5, opp != link.identity.lowercased() else { return nil }
+        return opp
+    }
+
+    /// Give the current friend a name on this computer (empty clears it).
+    func setFriendNickname(_ raw: String) {
+        guard let id = editableFriendID else { return }
+        let name = GameModel.cleanName(raw)
+        if name.isEmpty { friendNicknames.removeValue(forKey: id) } else { friendNicknames[id] = name }
+        UserDefaults.standard.set(friendNicknames, forKey: "friendNicknames")
+    }
+
+    func loadFriendNameDraft() {
+        guard let id = editableFriendID else { friendNameDraft = ""; return }
+        friendNameDraft = friendNicknames[id] ?? friendNames[id] ?? ""
+    }
+
+    /// Name shown in status lines for a sender.
+    func displaySender(senderID: String, fallback: String) -> String {
+        let id = senderID.lowercased()
+        if id == GameModel.builtInOpponentMD5 { return fallback }
+        if let n = friendNicknames[id], !n.isEmpty { return n }
+        if let n = friendNames[id], !n.isEmpty { return n }
+        if fallback == "Battleship Radar" { return friendDisplayName(id) }
+        return fallback
+    }
+
+    private var sentNameTo: String?
+    private var nameSends = 0
+
+    /// Tell the current friend my name (a few times per connection, in case one is missed).
+    func sendMyNameIfNeeded(force: Bool = false) {
+        guard !soloPlay, !myName.isEmpty, let opp = opponentMD5?.lowercased(),
+              opp != GameModel.builtInOpponentMD5, let gid = gameID else { return }
+        guard friendSetup || awaitingFriendConnection else { return }
+        if sentNameTo != opp { sentNameTo = opp; nameSends = 0 }
+        guard force || nameSends < 3 else { return }
+        nameSends += 1
+        sendGameText(to: opp, text: GameModel.outgoingName(gameID: gid, name: myName)) { _, _ in }
+    }
+
+    private var answeredName: Set<String> = []
+
+    func receiveFriendName(_ name: String, game: String, senderID: String) {
+        guard !senderID.isEmpty, senderID != link.identity.lowercased(),
+              senderID != GameModel.builtInOpponentMD5 else { return }
+        guard let mine = GameModel.gameID(myID: link.identity, opponentID: senderID), mine == game else { return }
+        let isCurrent = opponentMD5?.lowercased() == senderID
+        // Accept from the current opponent, or from a friend we are waiting to connect with, or a known contact.
+        let known = contacts.contains { $0.md5.lowercased() == senderID }
+        guard isCurrent || awaitingFriendConnection || known else { return }
+        if friendNames[senderID] != name {
+            friendNames[senderID] = name
+            UserDefaults.standard.set(friendNames, forKey: "friendNames")
+        }
+        // Reply with my own name once per friend, so both sides learn each other's names.
+        if isCurrent, !answeredName.contains(senderID), !myName.isEmpty, let gid = gameID {
+            answeredName.insert(senderID)
+            sendGameText(to: senderID, text: GameModel.outgoingName(gameID: gid, name: myName)) { _, _ in }
+        }
+    }
 
     /// A friend is connected: close the wizard and ask this player to set up ships.
     func friendConnected(_ md5: String, name: String, tellThem: Bool) {
@@ -1094,11 +1361,13 @@ final class GameModel: ObservableObject {
         if myShipsReady { sendHandshake("READY", to: md5) }
         status = friendSetupStatus
         link.contacts { [weak self] list in self?.contacts = list }
+        sendMyNameIfNeeded(force: true)
         beginFriendGameIfBothReady()
         save()
     }
 
-    func handleHandshake(_ kind: String, game: String?, senderID: String, sender: String) {
+    func handleHandshake(_ kind: String, game: String?, senderID: String, sender rawSender: String) {
+        let sender = displaySender(senderID: senderID, fallback: rawSender)
         guard !senderID.isEmpty else { return }
         let isCurrentOpponent = opponentMD5?.lowercased() == senderID
         if awaitingFriendConnection {
@@ -1133,6 +1402,7 @@ final class GameModel: ObservableObject {
                 sendHandshake("CONNECT", to: senderID)
             }
         }
+        sendMyNameIfNeeded()
         if !gameStarted { status = friendSetupStatus }
         beginFriendGameIfBothReady()
         save()
@@ -1161,6 +1431,15 @@ final class GameModel: ObservableObject {
 
     func applyMessage(senderID: String, sender: String, text: String) {
         if soloPlay { return }
+        if let beat = GameModel.parseHeartbeat(text) {
+            receiveHeartbeat(beat, senderID: senderID.lowercased())
+            return
+        }
+        if let named = GameModel.parseNameMessage(text) {
+            receiveFriendName(named.name, game: named.game, senderID: senderID.lowercased())
+            return
+        }
+        let sender = displaySender(senderID: senderID, fallback: sender)
         let parsed = GameModel.parseGameMessage(text)
         let tag: String?
         switch parsed {
@@ -1251,6 +1530,7 @@ final class GameModel: ObservableObject {
             status = "\(sender) fired at \(name): \(hit ? "hit" : "miss"). Your turn."
             save()
             fireQueuedShotIfReady()
+            lastAnswerSent = "\(hit ? "HIT" : "MISS")\(name)"
             // Reply with HIT or MISS over shortMessage.
             let replyTo = !senderID.isEmpty ? senderID.lowercased() : (opponentMD5?.lowercased() ?? "")
             if let gid = gameID, !replyTo.isEmpty {
@@ -1511,7 +1791,8 @@ final class GameModel: ObservableObject {
     var opponentName: String? {
         guard let md5 = opponentMD5 else { return nil }
         if soloPlay { return "CLI Opponent" }
-        return contacts.first { $0.md5 == md5 }?.name ?? md5
+        if md5.lowercased() == GameModel.builtInOpponentMD5 { return "CLI Opponent" }
+        return friendDisplayName(md5)
     }
 
     private var sharePicker: NSSharingServicePicker?
@@ -2234,17 +2515,36 @@ struct ContentView: View {
 
                 if let name = model.opponentName {
                     if model.contacts.count > 1 {
-                        Menu("Opponent: \(name)") {
+                        Menu {
                             ForEach(model.contacts, id: \.md5) { c in
-                                Button(c.name.isEmpty ? c.md5 : c.name) { model.chooseOpponent(c.md5) }
+                                Button(c.md5.lowercased() == GameModel.builtInOpponentMD5 ? "CLI Opponent" : model.friendDisplayName(c.md5)) { model.chooseOpponent(c.md5) }
                             }
+                        } label: {
+                            Text("Opponent: \(name)").foregroundStyle(.green)
                         }
                         .frame(maxWidth: 220)
+                        .tint(.green)
                     } else {
                         Text("Opponent: \(name)").foregroundStyle(.green)
                     }
                 } else {
                     Text("Opponent: none yet").foregroundStyle(.green.opacity(0.7))
+                }
+                if model.editableFriendID != nil {
+                    HStack(spacing: 4) {
+                        Text("Friend's name:").font(.caption).foregroundStyle(.green)
+                        TextField("Name", text: $model.friendNameDraft)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 110)
+                            .onSubmit { model.setFriendNickname(model.friendNameDraft) }
+                        Button("Save") { model.setFriendNickname(model.friendNameDraft) }
+                            .font(.caption)
+                            .buttonStyle(GreenOutlineButton())
+                    }
+                    .help("Name this friend on this computer. Leave empty to use the name they sent.")
+                    .onAppear { model.loadFriendNameDraft() }
+                    .onChange(of: model.opponentMD5) { _ in model.loadFriendNameDraft() }
+                    .onChange(of: model.friendNames) { _ in if model.friendNameDraft.isEmpty { model.loadFriendNameDraft() } }
                 }
                 if !model.turnText.isEmpty {
                     Text(model.turnText)
@@ -2442,6 +2742,16 @@ struct ContentView: View {
                     }
                 } else {
                     Text("Play a friend").font(.largeTitle).bold()
+                    HStack(spacing: 8) {
+                        Text("Your name:").foregroundStyle(.green)
+                        TextField("Name your friends will see", text: Binding(
+                            get: { model.myName },
+                            set: { model.setMyName($0) }
+                        ))
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 220)
+                    }
+                    .help("Your name is sent to your friend so they know who they are playing against.")
                     if model.knownFriends.isEmpty {
                         Text("No past friends yet. Use your QR or your friend's image below.")
                             .font(.caption)
@@ -2449,7 +2759,7 @@ struct ContentView: View {
                     } else {
                         Menu("Past friends…") {
                             ForEach(model.knownFriends, id: \.md5) { c in
-                                Button(c.name.isEmpty ? c.md5 : c.name) { model.chooseKnownFriend(c.md5) }
+                                Button(model.friendDisplayName(c.md5)) { model.chooseKnownFriend(c.md5) }
                             }
                         }
                         .frame(maxWidth: 280)
