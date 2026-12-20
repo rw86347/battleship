@@ -199,6 +199,10 @@ final class GameModel: ObservableObject {
     @Published var pendingShotCell: String? = nil
     /// Shot clicked when it was not my turn. Fired automatically when my turn arrives.
     @Published var queuedShotCell: String? = nil
+    /// Friend game: cells of my shots that got a result, and cells of the friend's shots I answered.
+    /// Only real shots. Cells filled in by a SUNK report are not counted, so the turn can be worked out from these.
+    var shotsFiredCells: [String] = []
+    var shotsReceivedCells: [String] = []
     @Published var enemyShips: [String: EnemyShipState] = [:]
     @Published var status = "My view: pick a ship on the left, then click a square to place it."
     @Published var linkStatus = "shortMessage starting…"
@@ -293,6 +297,8 @@ final class GameModel: ObservableObject {
         var coinFirstID: String?
         /// Friend game: opponent ships the friend told us were sunk, so they can be drawn.
         var knownEnemyShips: [PlacedShip]?
+        var shotsFiredCells: [String]?
+        var shotsReceivedCells: [String]?
     }
 
     init() {
@@ -309,6 +315,17 @@ final class GameModel: ObservableObject {
             soloPlay = saved.soloPlay ?? false
             computerShips = saved.computerShips ?? []
             knownEnemyShips = saved.knownEnemyShips ?? []
+            if let fired = saved.shotsFiredCells, let received = saved.shotsReceivedCells {
+                shotsFiredCells = fired
+                shotsReceivedCells = received
+            } else {
+                // Saved by an older build: take the marked cells, but not cells of a reported sunk ship that I never fired at
+                // myself. Those were filled in by the report. A sunk ship was hit on every cell, so this only drops extras
+                // when the marks cannot tell; keep every marked cell that is not part of a reported sunk ship, plus the
+                // sunk cells, because a sunk ship was hit by real shots.
+                shotsFiredCells = Array(theirMarks.keys)
+                shotsReceivedCells = Array(myMarks.keys)
+            }
             if let awaiting = saved.awaitingFriendConnection {
                 awaitingFriendConnection = awaiting
                 friendSetup = saved.friendSetup ?? false
@@ -340,7 +357,8 @@ final class GameModel: ObservableObject {
                    awaitingFriendConnection: awaitingFriendConnection, friendSetup: friendSetup,
                    myShipsReady: myShipsReady, theirShipsReady: theirShipsReady,
                    friendWizardOpen: showNewGameWizard && newGameWizardStep == 1 && awaitingFriendConnection,
-                   coinFirstID: coinFirstID, knownEnemyShips: knownEnemyShips)
+                   coinFirstID: coinFirstID, knownEnemyShips: knownEnemyShips,
+                   shotsFiredCells: shotsFiredCells, shotsReceivedCells: shotsReceivedCells)
         if let data = try? JSONEncoder().encode(saved) {
             try? data.write(to: saveURL, options: .atomic)
         }
@@ -631,6 +649,8 @@ final class GameModel: ObservableObject {
         queuedShotCell = nil
         enemyShips = [:]
         knownEnemyShips = []
+        shotsFiredCells = []
+        shotsReceivedCells = []
         gameStarted = false
         turnID = nil
         coinFirstID = nil
@@ -1482,8 +1502,8 @@ final class GameModel: ObservableObject {
         guard friendSetup, !soloPlay, gameStarted, let coin = coinFirstID, let gid = gameID else { return nil }
         let me = link.identity.lowercased()
         guard let opp = gid.split(separator: "-").map(String.init).first(where: { $0 != me }) else { return nil }
-        let fired = theirMarks.count
-        let received = myMarks.count
+        let fired = Set(shotsFiredCells).count
+        let received = Set(shotsReceivedCells).count
         let mine: Bool
         if coin == me {
             mine = fired <= received
@@ -1547,6 +1567,14 @@ final class GameModel: ObservableObject {
 
         // Neither side is waiting on a shot result: agree on the turn from the recorded shots.
         if pendingShotCell == nil, beat.pending == nil { correctTurnFromShots() }
+    }
+
+    func noteShotFired(_ k: String) {
+        if friendSetup, !soloPlay, !shotsFiredCells.contains(k) { shotsFiredCells.append(k) }
+    }
+
+    func noteShotReceived(_ k: String) {
+        if friendSetup, !soloPlay, !shotsReceivedCells.contains(k) { shotsReceivedCells.append(k) }
     }
 
     /// Put the turn where the coin toss and the recorded shots say it is.
@@ -1865,21 +1893,34 @@ final class GameModel: ObservableObject {
             let k = key(row: cell.row, col: cell.col)
             let name = cellName(row: cell.row, col: cell.col)
             let already = myMarks[k]
+            // A shot at a square the friend already fired at is a repeat (resent after a lost answer). Answer it again, but it is not a new shot.
+            let repeatedShot = friendSetup && !soloPlay && gameStarted && shotsReceivedCells.contains(k)
             if friendSetup, !soloPlay, gameStarted, isMyTurn, pendingShotCell == nil, already == nil {
                 status = "Ignored an out-of-turn shot at \(name) from \(sender)."
+                DebugLog.log("SHOT ignored out-of-turn \(name) | \(debugState())")
                 return
             }
             let hit = already == .hit || (already == nil && ship(at: cell.row, col: cell.col) != nil)
             if already == nil {
                 myMarks[k] = hit ? .hit : .miss
             }
+            if !repeatedShot { noteShotReceived(k) }
             SoundPlayer.shared.play(.cannon)
             SoundPlayer.shared.impact(hit: hit, after: 0.35)
-            // The player who received and resolved a shot gets the next turn.
-            setTurn(mine: true)
-            status = "\(sender) fired at \(name): \(hit ? "hit" : "miss"). Your turn."
+            if repeatedShot {
+                DebugLog.log("SHOT repeat \(name) answered again, turn unchanged | \(debugState())")
+            } else if friendSetup, !soloPlay, gameStarted, pendingShotCell != nil {
+                // Crossed shots: my own shot is still waiting for its result. Decide the turn when that result is in.
+                DebugLog.log("SHOT crossed \(name) while my shot \(pendingShotCell ?? "") is pending | \(debugState())")
+            } else if friendSetup, !soloPlay, gameStarted, expectedTurnFromShots() != nil {
+                if turnID != expectedTurnFromShots() { correctTurnFromShots() } else { fireQueuedShotIfReady() }
+            } else {
+                // The player who received and resolved a shot gets the next turn.
+                setTurn(mine: true)
+            }
+            status = "\(sender) fired at \(name): \(hit ? "hit" : "miss"). \(isMyTurn ? "Your turn." : "Waiting for the result of my shot.")"
             save()
-            fireQueuedShotIfReady()
+            if pendingShotCell == nil { fireQueuedShotIfReady() }
             lastAnswerSent = "\(hit ? "HIT" : "MISS")\(name)"
             // Reply with HIT or MISS over shortMessage.
             let replyTo = !senderID.isEmpty ? senderID.lowercased() : (opponentMD5?.lowercased() ?? "")
@@ -1896,6 +1937,17 @@ final class GameModel: ObservableObject {
             // A result of my shot goes on Their view (their waters).
             // Fall back to the remembered pending shot cell if the reply omitted the cell.
             let wasWaiting = pendingShotCell != nil
+            if friendSetup, !soloPlay, gameStarted {
+                // A result only counts for the shot that is waiting for it.
+                guard let pending = pendingShotCell?.uppercased() else {
+                    DebugLog.log("RESULT ignored: no shot waiting (\(cellText ?? "no cell")) | \(debugState())")
+                    return
+                }
+                if let c = cellText?.uppercased(), c != pending {
+                    DebugLog.log("RESULT ignored: \(c) does not answer my shot \(pending) | \(debugState())")
+                    return
+                }
+            }
             let resolvedText = cellText ?? pendingShotCell ?? ""
             guard let cell = parseCell(resolvedText) else {
                 status = "Message from \(sender): \(text)"
@@ -1909,10 +1961,20 @@ final class GameModel: ObservableObject {
                 pendingShotCell = nil
             }
             if wasWaiting {
-                // One shot per turn: after the result, the friend shoots.
-                setTurn(mine: false)
+                noteShotFired(k)
+                if friendSetup, !soloPlay, expectedTurnFromShots() != nil {
+                    // Whose turn it is follows from the coin toss and the shots each side completed,
+                    // so crossed shots cannot leave both sides waiting.
+                    setTurn(mine: false)
+                    turnID = expectedTurnFromShots()
+                    DebugLog.log("TURN from shots: fired=\(Set(shotsFiredCells).count) received=\(Set(shotsReceivedCells).count) turn=\(turnID?.prefix(8) ?? "nil") myTurn=\(isMyTurn)")
+                    if isMyTurn { view = .theirs }
+                } else {
+                    // One shot per turn: after the result, the friend shoots.
+                    setTurn(mine: false)
+                }
             }
-            status = "\(hit ? "Hit" : "Miss") at \(name) on their waters (from \(sender)). \(wasWaiting ? "Their turn." : "")"
+            status = "\(hit ? "Hit" : "Miss") at \(name) on their waters (from \(sender)). \(wasWaiting ? (isMyTurn ? "Your turn." : "Their turn.") : "")"
             loadKnownEnemyShips()
             refreshEnemySidebar()
             save()
@@ -2915,13 +2977,6 @@ struct ContentView: View {
                     Button("Start game") { model.startGame() }
                         .buttonStyle(GreenOutlineButton())
                 }
-                Button(model.soloPlay ? "Computer opponent" : "Play computer") { model.playComputer() }
-                    .buttonStyle(GreenOutlineButton())
-                Button("Import QR…") { model.importQR() }
-                    .buttonStyle(GreenOutlineButton())
-                    .disabled(!model.shortMessageReady)
-                Button("My QR") { model.showMyQR() }
-                    .buttonStyle(GreenOutlineButton())
             }
             .padding(.horizontal, 12)
             .padding(.top, 8)
