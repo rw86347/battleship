@@ -199,6 +199,8 @@ final class GameModel: ObservableObject {
         var theirShipsReady: Bool?
         var friendWizardOpen: Bool?
         var coinFirstID: String?
+        /// Friend game: opponent ships the friend told us were sunk, so they can be drawn.
+        var knownEnemyShips: [PlacedShip]?
     }
 
     init() {
@@ -214,6 +216,7 @@ final class GameModel: ObservableObject {
             pendingShotCell = saved.pendingShotCell
             soloPlay = saved.soloPlay ?? false
             computerShips = saved.computerShips ?? []
+            knownEnemyShips = saved.knownEnemyShips ?? []
             if let awaiting = saved.awaitingFriendConnection {
                 awaitingFriendConnection = awaiting
                 friendSetup = saved.friendSetup ?? false
@@ -244,7 +247,7 @@ final class GameModel: ObservableObject {
                    awaitingFriendConnection: awaitingFriendConnection, friendSetup: friendSetup,
                    myShipsReady: myShipsReady, theirShipsReady: theirShipsReady,
                    friendWizardOpen: showNewGameWizard && newGameWizardStep == 1 && awaitingFriendConnection,
-                   coinFirstID: coinFirstID)
+                   coinFirstID: coinFirstID, knownEnemyShips: knownEnemyShips)
         if let data = try? JSONEncoder().encode(saved) {
             try? data.write(to: saveURL, options: .atomic)
         }
@@ -420,6 +423,7 @@ final class GameModel: ObservableObject {
         pendingShotCell = nil
         queuedShotCell = nil
         enemyShips = [:]
+        knownEnemyShips = []
         gameStarted = false
         turnID = nil
         coinFirstID = nil
@@ -532,7 +536,45 @@ final class GameModel: ObservableObject {
         enemyFleet().filter { enemyShipSunk($0) }
     }
 
+    /// Tells the friend where each of my sunk ships is, so it can be drawn under the fires on their Their view.
+    func sendMySunkShips(to md5: String, answering cell: (row: Int, col: Int)? = nil) {
+        guard !soloPlay, friendSetup, let gid = gameID, !md5.isEmpty else { return }
+        for ship in ships {
+            let hits = ship.cells.filter { myMarks[key(row: $0.row, col: $0.col)] == .hit }.count
+            if hits == 0 { continue }
+            let text: String
+            if hits == ship.kind.length {
+                text = "\(gid) SUNK \(ship.kind.rawValue.uppercased()) \(cellName(row: ship.row, col: ship.col)) \(ship.horizontal ? "H" : "V")"
+            } else {
+                // Only the kind, so the friend's right sidebar can show it as hit without revealing where it is.
+                text = "\(gid) SHIPHIT \(ship.kind.rawValue.uppercased()) HIT"
+            }
+            sendGameText(to: md5, text: text) { _, _ in }
+        }
+    }
+
+    /// Catch-up: resend my sunk ships now and then, so a friend who missed the report still gets it.
+    func resendMySunkShipsIfNeeded() {
+        guard !soloPlay, friendSetup, gameStarted, let opp = opponentMD5,
+              opp.lowercased() != GameModel.builtInOpponentMD5 else { return }
+        sendMySunkShips(to: opp)
+    }
+
+    func recordEnemySunk(kindName: String, cellText: String, horizontal: Bool) {
+        guard let kind = ShipKind(rawValue: kindName), let cell = parseCell(cellText) else { return }
+        let ship = PlacedShip(kind: kind, row: cell.row, col: cell.col, horizontal: horizontal)
+        guard ship.cells.allSatisfy({ $0.row < 10 && $0.col < 10 }) else { return }
+        knownEnemyShips.removeAll { $0.kind == kind }
+        knownEnemyShips.append(ship)
+        // The report means every cell of that ship was hit.
+        for c in ship.cells { theirMarks[key(row: c.row, col: c.col)] = .hit }
+        enemyShips[kind.rawValue] = .sunk
+        refreshEnemySidebar()
+        save()
+    }
+
     func refreshEnemySidebar() {
+        if !soloPlay, opponentMD5?.lowercased() != GameModel.builtInOpponentMD5, knownEnemyShips.isEmpty { return }
         let fleet = enemyFleet()
         guard !fleet.isEmpty else { return }
         for ship in fleet {
@@ -775,6 +817,10 @@ final class GameModel: ObservableObject {
         case handshake(game: String?, kind: String)
         /// Coin toss result: the account id that shoots first.
         case coin(game: String?, firstID: String)
+        /// The defender reports one of its ships was sunk: kind, first cell, H or V.
+        case sunkShip(game: String?, kind: String, cell: String, horizontal: Bool)
+        /// The defender reports that one of its ships has been hit (but not sunk).
+        case shipHit(game: String?, kind: String)
         case notAGameMessage
     }
 
@@ -804,6 +850,24 @@ final class GameModel: ObservableObject {
         }
         var parts = trimmed.uppercased().split(whereSeparator: { $0 == " " || $0 == "," }).map(String.init)
         var tag: String?
+        // "<game id> SUNK <kind> <cell> <H|V>". Older builds see this as not a game message and ignore it.
+        if parts.count == 5 || parts.count == 4 {
+            if parts.count >= 4 && parts[0] != "SUNK" && parts[0] != "SHIPHIT" {
+                if isGameID(parts[0]) {
+                    tag = parts[0].lowercased()
+                } else if parts[0] != gameTag {
+                    return .otherGame(parts[0])
+                }
+                parts.removeFirst()
+            }
+            if parts.count == 3, parts[0] == "SHIPHIT", parts[2] == "HIT" {
+                return .shipHit(game: tag, kind: parts[1].lowercased())
+            }
+            if parts.count == 4, parts[0] == "SUNK", parts[3] == "H" || parts[3] == "V" {
+                return .sunkShip(game: tag, kind: parts[1].lowercased(), cell: parts[2], horizontal: parts[3] == "H")
+            }
+            return .notAGameMessage
+        }
         if parts.count == 3 {
             if isGameID(parts[0]) {
                 tag = parts[0].lowercased()
@@ -979,6 +1043,7 @@ final class GameModel: ObservableObject {
            let opp = opponentMD5, let gid = gameID {
             sendGameText(to: opp, text: "\(gid) FIRST \(coin)") { _, _ in }
         }
+        if handshakeTicks % 50 == 0 { resendMySunkShipsIfNeeded() }
     }
     private var handshakeTicks = 0
     private var loadingWizardQR = false
@@ -1074,7 +1139,7 @@ final class GameModel: ObservableObject {
         let parsed = GameModel.parseGameMessage(text)
         let tag: String?
         switch parsed {
-        case .incomingShot(let g, _), .result(let g, _, _), .handshake(let g, _), .coin(let g, _): tag = g
+        case .incomingShot(let g, _), .result(let g, _, _), .handshake(let g, _), .coin(let g, _), .sunkShip(let g, _, _, _), .shipHit(let g, _): tag = g
         case .otherGame(let game):
             status = "Ignored a message for another game (\(game)) from \(sender)"
             return
@@ -1098,6 +1163,24 @@ final class GameModel: ObservableObject {
                 startGame()
             }
             applyCoin(firstID, announce: false)
+            return
+        }
+        if case .sunkShip(let g, let kindName, let cellText, let horizontal) = parsed {
+            if let why = gameMismatch(g) {
+                status = "Ignored a sunk-ship report from \(sender): \(why)"
+                return
+            }
+            if let opp = opponentMD5?.lowercased(), !from.isEmpty, from != opp { return }
+            recordEnemySunk(kindName: kindName, cellText: cellText, horizontal: horizontal)
+            return
+        }
+        if case .shipHit(let g, let kindName) = parsed {
+            if gameMismatch(g) != nil { return }
+            if let opp = opponentMD5?.lowercased(), !from.isEmpty, from != opp { return }
+            if let kind = ShipKind(rawValue: kindName), enemyShips[kind.rawValue] != .sunk {
+                enemyShips[kind.rawValue] = .hit
+                save()
+            }
             return
         }
         if let why = gameMismatch(tag) {
@@ -1151,6 +1234,8 @@ final class GameModel: ObservableObject {
                     guard let self, !ok else { return }
                     self.status = "\(sender) fired at \(name): \(hit ? "hit" : "miss") (reply failed: \(detail)). Your turn."
                 }
+                // Their view can only draw a sunk ship if it knows where that ship is.
+                sendMySunkShips(to: replyTo)
             }
         case .result(_, let hit, let cellText):
             // A result of my shot goes on Their view (their waters).
