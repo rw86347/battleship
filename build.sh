@@ -13,8 +13,8 @@ swiftc -O \
   -import-objc-header BridgingHeader.h \
   -Xcc -I -Xcc "$PWD/shortmessage/include" \
   -framework SwiftUI -framework AppKit -framework AVFoundation -framework Vision \
-  -framework Security -framework CoreFoundation \
-  BattleshipRadarApp.swift ShortMessageLink.swift \
+  -framework Security -framework CoreFoundation -framework Network \
+  BattleshipRadarApp.swift ShortMessageLink.swift NearbyLink.swift \
   build-obj/shortmessage.o build-obj/qrcodegen.o \
   -o "$APP/Contents/MacOS/BattleshipRadar"
 codesign --force --sign - "$APP"

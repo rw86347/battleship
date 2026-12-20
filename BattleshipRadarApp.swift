@@ -148,6 +148,35 @@ final class GameModel: ObservableObject {
     @Published var ownQR: NSImage?
     @Published var showOwnQR = false
     let link = ShortMessageLink()
+    /// Bonjour/local-network delivery, used in addition to the shortMessage relay.
+    let nearby = NearbyLink()
+    private var nearbyStarted = false
+
+    /// Sends a game message. If the other computer was found nearby with Bonjour, the
+    /// message goes directly over the local network; otherwise (or if the local send is
+    /// not acknowledged) it goes through the shortMessage relay as before.
+    func sendGameText(to md5: String, text: String, completion: @escaping (Bool, String) -> Void) {
+        nearby.send(to: md5, text: text) { [weak self] delivered, mid in
+            guard let self else { return }
+            if delivered {
+                DispatchQueue.main.async { completion(true, "nearby") }
+                return
+            }
+            let relayText = mid.isEmpty ? text : NearbyEnvelope.wrap(text, mid: mid)
+            self.link.sendText(to: md5, text: relayText, completion: completion)
+        }
+    }
+
+    /// Starts Bonjour once shortMessage has loaded this computer's id.
+    func startNearbyIfReady() {
+        guard !nearbyStarted, !link.identity.isEmpty else { return }
+        nearbyStarted = true
+        nearby.start(myID: link.identity) { [weak self] senderID, sender, text in
+            DispatchQueue.main.async {
+                self?.applyMessage(senderID: senderID, sender: sender, text: text)
+            }
+        }
+    }
 
     private var saveURL: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -225,7 +254,11 @@ final class GameModel: ObservableObject {
         loadKnownEnemyShips()
         link.start { [weak self] senderID, sender, text in
             DispatchQueue.main.async {
-                self?.applyMessage(senderID: senderID, sender: sender, text: text)
+                guard let self else { return }
+                // A relay copy of a message that also went over the local network.
+                let unwrapped = NearbyEnvelope.unwrap(text)
+                if let mid = unwrapped.mid, self.nearby.isDuplicate(mid) { return }
+                self.applyMessage(senderID: senderID, sender: sender, text: unwrapped.text)
             }
         }
         Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
@@ -233,7 +266,8 @@ final class GameModel: ObservableObject {
             if self.linkStatus != self.link.status {
                 self.linkStatus = self.link.status
             }
-            let log = self.link.startupLog
+            self.startNearbyIfReady()
+            let log = self.link.startupLog + self.nearby.log
             if self.startupLog != log {
                 self.startupLog = log
             }
@@ -339,7 +373,7 @@ final class GameModel: ObservableObject {
             setTurn(mine: false)
             status = "Firing at \(name)…"
             save()
-            link.sendText(to: opp, text: payload) { [weak self] ok, detail in
+            sendGameText(to: opp, text: payload) { [weak self] ok, detail in
                 guard let self else { return }
                 if ok {
                     self.status = "Fired at \(name). Waiting for result — their turn."
@@ -868,7 +902,7 @@ final class GameModel: ObservableObject {
             status = "Coin toss: your friend shoots first."
         }
         if announce, let opp = opponentMD5 {
-            link.sendText(to: opp, text: "\(gid) FIRST \(first)") { _, _ in }
+            sendGameText(to: opp, text: "\(gid) FIRST \(first)") { _, _ in }
         }
         save()
     }
@@ -908,7 +942,7 @@ final class GameModel: ObservableObject {
             pendingHandshake.append((kind, md5))
             return
         }
-        link.sendText(to: md5, text: "\(gid) \(kind)") { [weak self] ok, detail in
+        sendGameText(to: md5, text: "\(gid) \(kind)") { [weak self] ok, detail in
             guard let self, !ok else { return }
             self.qrStatus = "Could not send \(kind) to your friend: \(detail)"
         }
@@ -943,7 +977,7 @@ final class GameModel: ObservableObject {
         if handshakeTicks % 5 == 0, friendSetup, !soloPlay, gameStarted,
            let coin = coinFirstID, iTossTheCoin, myMarks.isEmpty, theirMarks.isEmpty,
            let opp = opponentMD5, let gid = gameID {
-            link.sendText(to: opp, text: "\(gid) FIRST \(coin)") { _, _ in }
+            sendGameText(to: opp, text: "\(gid) FIRST \(coin)") { _, _ in }
         }
     }
     private var handshakeTicks = 0
@@ -1113,7 +1147,7 @@ final class GameModel: ObservableObject {
             let replyTo = !senderID.isEmpty ? senderID.lowercased() : (opponentMD5?.lowercased() ?? "")
             if let gid = gameID, !replyTo.isEmpty {
                 let replyText = GameModel.outgoingResult(gameID: gid, hit: hit, cell: name)
-                link.sendText(to: replyTo, text: replyText) { [weak self] ok, detail in
+                sendGameText(to: replyTo, text: replyText) { [weak self] ok, detail in
                     guard let self, !ok else { return }
                     self.status = "\(sender) fired at \(name): \(hit ? "hit" : "miss") (reply failed: \(detail)). Your turn."
                 }
@@ -1235,7 +1269,7 @@ final class GameModel: ObservableObject {
         setTurn(mine: false)
         status = "Firing queued shot at \(queued)…"
         save()
-        link.sendText(to: opp, text: payload) { [weak self] ok, detail in
+        sendGameText(to: opp, text: payload) { [weak self] ok, detail in
             guard let self else { return }
             if ok {
                 self.status = "Fired queued shot at \(queued). Waiting for result — their turn."

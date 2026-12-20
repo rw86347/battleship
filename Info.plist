@@ -17,5 +17,11 @@
   <dict>
     <key>NSAllowsArbitraryLoads</key><true/>
   </dict>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>Battleship Radar looks for your friend's computer on the local network so moves arrive faster.</string>
+  <key>NSBonjourServices</key>
+  <array>
+    <string>_bsradar._tcp</string>
+  </array>
 </dict>
 </plist>
