@@ -456,7 +456,32 @@ final class GameModel: ObservableObject {
         status = "New game against a friend. Export your QR PNG, or import the image your friend sent."
         showMyQR()
         showOwnQR = false
+        link.contacts { [weak self] list in self?.contacts = list }
         save()
+    }
+
+    /// Past friends: shortMessage contacts, without the built-in computer opponent or this app itself.
+    var knownFriends: [(md5: String, name: String)] {
+        let mine = link.identity.lowercased()
+        return contacts
+            .filter { c in
+                let id = c.md5.lowercased()
+                return !id.isEmpty && id != GameModel.builtInOpponentMD5 && id != mine
+            }
+            .sorted { ($0.name.isEmpty ? $0.md5 : $0.name).localizedCaseInsensitiveCompare($1.name.isEmpty ? $1.md5 : $1.name) == .orderedAscending }
+    }
+
+    /// A past friend was picked in the new-game wizard: connect using the saved contact, no QR needed.
+    func chooseKnownFriend(_ md5: String) {
+        let md5 = md5.lowercased()
+        guard shortMessageReady else {
+            qrStatus = "shortMessage is not ready yet. Choosing a friend waits until it is ready."
+            return
+        }
+        guard knownFriends.contains(where: { $0.md5.lowercased() == md5 }) else { return }
+        let name = contacts.first { $0.md5.lowercased() == md5 }?.name ?? ""
+        qrStatus = ""
+        friendConnected(md5, name: name.isEmpty ? "your friend" : name, tellThem: true)
     }
 
     func exportQRPNG() {
@@ -2417,6 +2442,21 @@ struct ContentView: View {
                     }
                 } else {
                     Text("Play a friend").font(.largeTitle).bold()
+                    if model.knownFriends.isEmpty {
+                        Text("No past friends yet. Use your QR or your friend's image below.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Menu("Past friends…") {
+                            ForEach(model.knownFriends, id: \.md5) { c in
+                                Button(c.name.isEmpty ? c.md5 : c.name) { model.chooseKnownFriend(c.md5) }
+                            }
+                        }
+                        .frame(maxWidth: 280)
+                        .disabled(!model.shortMessageReady)
+                    }
+                    Text("Or connect a new friend:")
+                        .font(.caption)
                     Text("Either way works: export your PNG for your friend, or import the image your friend sent.")
                         .font(.caption)
                         .multilineTextAlignment(.center)
