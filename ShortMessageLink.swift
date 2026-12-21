@@ -4,7 +4,33 @@ import Foundation
 /// Dropbox/dev/shortMessage/lib/c (commit 29f732f).
 final class ShortMessageLink {
     private var client: OpaquePointer?
-    private(set) var status = "shortMessage not started"
+    private let stateLock = NSLock()
+    private var _status = "shortMessage not started"
+    /// Latest status line. Written by the startup/poll thread, read by the main thread.
+    private(set) var status: String {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _status }
+        set { stateLock.lock(); _status = newValue; stateLock.unlock() }
+    }
+    private var _identityLoaded = false
+    /// True once this computer's identity is loaded. Stays true afterwards: a later relay
+    /// error (for example "cannot connect") does not make shortMessage "not started" again.
+    /// Before, the app treated any relay error as "starting", which put the
+    /// "Starting shortMessage" overlay back over the game.
+    var identityLoaded: Bool {
+        stateLock.lock(); defer { stateLock.unlock() }; return _identityLoaded
+    }
+    private var _relayProblem: String? = nil
+    /// Last relay error while polling, or nil while the long poll works.
+    var relayProblem: String? {
+        stateLock.lock(); defer { stateLock.unlock() }; return _relayProblem
+    }
+    private var _pollStats = (started: 0, finished: 0, lastStart: Date.distantPast, lastEnd: Date.distantPast)
+    /// Long-poll counters, for tests and the debug log.
+    var pollStats: (started: Int, finished: Int, lastStart: Date, lastEnd: Date) {
+        stateLock.lock(); defer { stateLock.unlock() }; return _pollStats
+    }
+    /// Seconds the relay holds each long poll (the relay default).
+    static let longPollSeconds = 25.0
     private let logLock = NSLock()
     private var logLines: [String] = ["Waiting to start shortMessage."]
     var startupLog: [String] {
@@ -132,6 +158,9 @@ final class ShortMessageLink {
                 ? String(format: "shortMessage ready, new identity %@. Key created in %.2f seconds.", String(md5.prefix(8)), elapsed)
                 : String(format: "shortMessage ready, identity %@. Loaded in %.2f seconds.", String(md5.prefix(8)), elapsed)
             self.note(ready)
+            self.stateLock.lock()
+            self._identityLoaded = true
+            self.stateLock.unlock()
             DispatchQueue.main.async {
                 self.identity = md5
             }
@@ -141,15 +170,35 @@ final class ShortMessageLink {
 
     private func listen(_ handle: OpaquePointer, onMessage: @escaping (String, String, String) -> Void) {
         listening = true
+        var failures = 0
+        var announcedProblem: String? = nil
         while listening {
             var messages: UnsafeMutablePointer<sm_message>?
             var count: Int = 0
-            let rc = sm_poll(handle, 2, &messages, &count)
+            // Keep a long poll open: the relay holds the request up to 25 s and answers as soon
+            // as a message arrives, then the next long poll starts straight away.
+            stateLock.lock(); _pollStats.started += 1; _pollStats.lastStart = Date(); stateLock.unlock()
+            let rc = sm_poll(handle, ShortMessageLink.longPollSeconds, &messages, &count)
+            stateLock.lock(); _pollStats.finished += 1; _pollStats.lastEnd = Date(); stateLock.unlock()
             if rc != 0 {
                 let err = String(cString: sm_last_error(handle))
-                DispatchQueue.main.async { self.status = "shortMessage: \(err)" }
-                Thread.sleep(forTimeInterval: 5)
+                failures += 1
+                stateLock.lock(); _relayProblem = err; stateLock.unlock()
+                // Keep the "shortMessage ready" status: the identity is loaded and nearby
+                // (Bonjour) delivery still works. Report the relay problem once, not on every retry.
+                if announcedProblem != err {
+                    announcedProblem = err
+                    note("shortMessage relay problem: \(err). Retrying; nearby delivery still works.")
+                }
+                // Retry soon at first, then back off to 10 s while the relay stays unreachable.
+                Thread.sleep(forTimeInterval: min(10, Double(failures)))
                 continue
+            }
+            if failures > 0 {
+                failures = 0
+                announcedProblem = nil
+                stateLock.lock(); _relayProblem = nil; stateLock.unlock()
+                note("shortMessage relay reachable again. Long poll open.")
             }
             if let messages, count > 0 {
                 for i in 0..<count {
@@ -161,14 +210,11 @@ final class ShortMessageLink {
                 }
                 sm_messages_free(messages, count)
             }
-            // Brief yield between polls so contactQueue (sendText / addContact / contacts)
-            // can acquire the C client mutex without starving behind the next long poll.
-            Thread.sleep(forTimeInterval: 0.05)
         }
     }
 
-    // The polling thread holds the library lock during its 2 s long poll, so
-    // contact and send calls run on their own thread and wait at most ~2 s for that lock.
+    // Contact and send calls run on their own thread. The long poll does not hold the
+    // library lock while it waits on the network, so sends are not delayed by it.
     private let contactQueue = DispatchQueue(label: "battleship.shortmessage.contacts")
 
     // sm_qr_png_bytes does not use the client lock, so the QR is built on its own queue.

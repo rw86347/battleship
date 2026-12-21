@@ -21,11 +21,20 @@ final class NearbyLink {
     private var listener: NWListener?
     private var browser: NWBrowser?
     private var started = false
+    private var listenerRetryPending = false
+    private var browserRetryPending = false
+    /// Bonjour services seen in the latest browse results.
+    private var advertised: Set<String> = []
+    private var advertisedEndpoints: [String: NWEndpoint] = [:]
 
     private final class Peer {
         let conn: NWConnection
         var id: String?
         var buffer = Data()
+        /// Bonjour service name this connection came from, when known.
+        var serviceName: String?
+        /// When the connection first went to waiting (no network path), or nil.
+        var waitingSince: Date?
         init(_ c: NWConnection) { conn = c }
     }
     private var peers: [ObjectIdentifier: Peer] = [:]
@@ -94,8 +103,17 @@ final class NearbyLink {
                 guard let self else { conn.cancel(); return }
                 self.attach(conn)
             }
-            l.stateUpdateHandler = { [weak self] state in
-                if case .failed(let e) = state { self?.note("Nearby: listener failed (\(e)). Relay still used.") }
+            l.stateUpdateHandler = { [weak self, weak l] state in
+                guard let self, let l, self.listener === l else { return }
+                switch state {
+                case .failed(let e):
+                    self.note("Nearby: listener failed (\(e)). Relay still used; trying Bonjour again in 3 s.")
+                    self.retryListener()
+                case .waiting(let e):
+                    self.note("Nearby: listener waiting (\(e)). Relay still used.")
+                default:
+                    break
+                }
             }
             l.start(queue: queue)
             listener = l
@@ -109,8 +127,32 @@ final class NearbyLink {
         let params = NWParameters.tcp
         params.includePeerToPeer = true
         let b = NWBrowser(for: .bonjour(type: NearbyLink.serviceType, domain: nil), using: params)
-        b.browseResultsChangedHandler = { [weak self] results, _ in
-            guard let self else { return }
+        b.browseResultsChangedHandler = { [weak self, weak b] results, changes in
+            guard let self, let b, self.browser === b else { return }
+            var names: Set<String> = []
+            for r in results {
+                if case let .service(n, _, _, _) = r.endpoint {
+                    names.insert(n)
+                    self.advertisedEndpoints[n] = r.endpoint
+                }
+            }
+            self.advertised = names
+            // A friend's Bonjour advertisement went away: drop the nearby connection now, so
+            // messages go through the shortMessage relay straight away instead of waiting for
+            // the dead local connection to time out.
+            for change in changes {
+                guard case let .removed(result) = change,
+                      case let .service(name, _, _, _) = result.endpoint else { continue }
+                if results.contains(where: { r in
+                    if case let .service(n, _, _, _) = r.endpoint { return n == name }
+                    return false
+                }) { continue }
+                for peer in Array(self.peers.values) where peer.serviceName == name
+                    || (peer.serviceName == nil && peer.id.map { "bsr-" + String($0.prefix(16)) } == name) {
+                    if let id = peer.id { self.note("Nearby: Bonjour lost \(id.prefix(8)). Messages go through the relay.") }
+                    self.drop(peer)
+                }
+            }
             for r in results {
                 guard case let .service(name, _, _, _) = r.endpoint else { continue }
                 guard name.hasPrefix("bsr-"), name != self.serviceName else { continue }
@@ -124,32 +166,129 @@ final class NearbyLink {
                 self.attach(NWConnection(to: r.endpoint, using: params))
             }
         }
+        b.stateUpdateHandler = { [weak self, weak b] state in
+            guard let self, let b, self.browser === b else { return }
+            switch state {
+            case .failed(let e):
+                self.note("Nearby: Bonjour browse failed (\(e)). Relay still used; trying Bonjour again in 3 s.")
+                self.retryBrowser()
+            case .waiting(let e):
+                self.note("Nearby: Bonjour browse waiting (\(e)). Relay still used.")
+            default:
+                break
+            }
+        }
         b.start(queue: queue)
         browser = b
     }
 
+    /// Bonjour can fail or stop (for example local network permission or a network change).
+    /// Start it again instead of staying without nearby delivery until the app restarts.
+    private func retryListener() {
+        guard !listenerRetryPending else { return }
+        listenerRetryPending = true
+        listener?.cancel()
+        listener = nil
+        queue.asyncAfter(deadline: .now() + 3) {
+            self.listenerRetryPending = false
+            guard self.started else { return }
+            self.startListener()
+        }
+    }
+
+    private func retryBrowser() {
+        guard !browserRetryPending else { return }
+        browserRetryPending = true
+        browser?.cancel()
+        browser = nil
+        queue.asyncAfter(deadline: .now() + 3) {
+            self.browserRetryPending = false
+            guard self.started else { return }
+            self.startBrowser()
+        }
+    }
+
     private func attach(_ conn: NWConnection) {
         let peer = Peer(conn)
+        if case let .service(name, _, _, _) = conn.endpoint { peer.serviceName = name }
         peers[ObjectIdentifier(peer)] = peer
         conn.stateUpdateHandler = { [weak self, weak peer] state in
             guard let self, let peer else { return }
             switch state {
             case .ready:
+                peer.waitingSince = nil
                 self.sendFrame(peer, ["t": "hello", "id": self.myID])
                 self.receive(peer)
             case .failed, .cancelled:
                 self.drop(peer)
+            case .waiting(let e):
+                // No network path. It can be brief, so give it 3 s; if still waiting, drop it so
+                // messages go through the relay, and connect again if the friend is still advertised.
+                if peer.waitingSince == nil { peer.waitingSince = Date() }
+                self.queue.asyncAfter(deadline: .now() + 3) { [weak self, weak peer] in
+                    guard let self, let peer, self.peers[ObjectIdentifier(peer)] != nil,
+                          case .waiting = peer.conn.state else { return }
+                    self.note("Nearby: local connection lost (\(e)). Messages go through the relay.")
+                    let name = peer.serviceName
+                    self.drop(peer)
+                    if let name, name != self.serviceName, self.serviceName < name,
+                       self.advertised.contains(name), self.started {
+                        self.queue.asyncAfter(deadline: .now() + 2) { [weak self] in
+                            guard let self, self.started, self.advertised.contains(name) else { return }
+                            let already = self.peers.values.contains { p in
+                                if case let .service(n, _, _, _) = p.conn.endpoint { return n == name }
+                                return false
+                            }
+                            if !already, let ep = self.advertisedEndpoints[name] {
+                                self.attach(NWConnection(to: ep, using: NWParameters.tcp))
+                            }
+                        }
+                    }
+                }
             default:
                 break
             }
         }
         conn.start(queue: queue)
+        // Do not keep a half-open local connection forever if it never becomes ready.
+        self.queue.asyncAfter(deadline: .now() + 10) { [weak self, weak peer] in
+            guard let self, let peer, self.peers[ObjectIdentifier(peer)] != nil, peer.id == nil else { return }
+            if peer.conn.state != .ready { self.drop(peer) }
+        }
+    }
+
+    private var reconnectPending: Set<String> = []
+
+    /// A nearby connection ended while the friend's Bonjour advertisement is still there
+    /// (for example the local path failed for a moment). Messages go through the relay in the
+    /// meantime; the side that opens connections tries the local connection again, so nearby
+    /// delivery comes back without waiting for the advertisement to disappear and return.
+    private func reconnectIfAdvertised(_ peer: Peer) {
+        guard started else { return }
+        let name = peer.serviceName ?? peer.id.map { "bsr-" + String($0.prefix(16)) }
+        guard let name, name != serviceName, serviceName < name, advertised.contains(name),
+              !reconnectPending.contains(name) else { return }
+        reconnectPending.insert(name)
+        queue.asyncAfter(deadline: .now() + 2) { [weak self] in
+            guard let self else { return }
+            self.reconnectPending.remove(name)
+            guard self.started, self.advertised.contains(name) else { return }
+            let already = self.peers.values.contains { p in
+                if case let .service(n, _, _, _) = p.conn.endpoint { return n == name }
+                return p.serviceName == name || p.id.map { "bsr-" + String($0.prefix(16)) } == name
+            }
+            if !already, let ep = self.advertisedEndpoints[name] {
+                self.note("Nearby: trying the local connection to \(name.dropFirst(4).prefix(8)) again.")
+                self.attach(NWConnection(to: ep, using: NWParameters.tcp))
+            }
+        }
     }
 
     private func drop(_ peer: Peer) {
         let key = ObjectIdentifier(peer)
         guard peers[key] != nil else { return }
         peers[key] = nil
+        reconnectIfAdvertised(peer)
         if let id = peer.id, byID[id] === peer {
             byID[id] = nil
             note("Nearby: \(id.prefix(8)) left the local network. Messages go through the relay.")

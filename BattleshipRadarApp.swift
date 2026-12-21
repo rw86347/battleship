@@ -207,7 +207,11 @@ final class GameModel: ObservableObject {
     @Published var status = "My view: pick a ship on the left, then click a square to place it."
     @Published var linkStatus = "shortMessage starting…"
     @Published var startupLog = ["Waiting to start shortMessage."]
-    var shortMessageReady: Bool { linkStatus.hasPrefix("shortMessage ready") }
+    /// True once shortMessage has loaded this computer's identity. A later relay error does not
+    /// turn this off, so the "Starting shortMessage" overlay does not come back over the game.
+    @Published var shortMessageStarted = false
+    var shortMessageReady: Bool { shortMessageStarted }
+    private var lastLoggedRelayProblem: String? = nil
     @Published var contacts: [(md5: String, name: String)] = []
     /// This player's own name, sent to friends so they know who they are playing against.
     @Published var myName: String = UserDefaults.standard.string(forKey: "myPlayerName") ?? ""
@@ -218,6 +222,18 @@ final class GameModel: ObservableObject {
     /// Text in the "Friend's name" field.
     @Published var friendNameDraft = ""
     @Published var opponentMD5: String? = UserDefaults.standard.string(forKey: "opponentMD5")
+
+    /// Friend chat: messages typed here and received from the friend, oldest first. Not saved.
+    struct ChatLine: Identifiable, Equatable {
+        let id: String
+        let mine: Bool
+        let who: String
+        let text: String
+    }
+    @Published var chatLines: [ChatLine] = []
+    @Published var chatNote = ""
+    private var seenChatTokens: Set<String> = []
+    private var chatFriend: String?
     /// One-person play against the built-in CLI Opponent login. Shots stay inside the app.
     @Published var soloPlay = false
     @Published var showNewGameWizard = false
@@ -380,6 +396,15 @@ final class GameModel: ObservableObject {
             if self.linkStatus != self.link.status {
                 self.linkStatus = self.link.status
             }
+            if !self.shortMessageStarted, self.link.identityLoaded {
+                self.shortMessageStarted = true
+                DebugLog.log("shortMessage identity loaded; startup overlay closed")
+            }
+            let relayProblem = self.link.relayProblem
+            if relayProblem != self.lastLoggedRelayProblem {
+                self.lastLoggedRelayProblem = relayProblem
+                DebugLog.log(relayProblem.map { "shortMessage relay problem: \($0)" } ?? "shortMessage relay ok")
+            }
             self.startNearbyIfReady()
             let log = self.link.startupLog + self.nearby.log
             if self.startupLog != log {
@@ -389,7 +414,7 @@ final class GameModel: ObservableObject {
             self.updateTurnReminder()
             self.sendPendingNewGame()
             self.handshakeTick()
-            if !self.link.status.hasPrefix("shortMessage ready") { return }
+            if !self.link.identityLoaded { return }
             if self.contacts.isEmpty && !self.contactsLoaded {
                 self.contactsLoaded = true
                 self.link.contacts { list in self.contacts = list }
@@ -558,10 +583,11 @@ final class GameModel: ObservableObject {
     }
 
     /// Obvious end-of-game result. Nil while the game is still going.
+    /// The winner sees "You won"; the loser sees "You lost".
     var endMessage: String? {
         guard gameStarted else { return nil }
         if enemyFleetSunk { return "You won" }
-        if myFleetSunk { return "They won" }
+        if myFleetSunk { return "You lost" }
         return nil
     }
 
@@ -1147,6 +1173,29 @@ final class GameModel: ObservableObject {
         return (parts[0].lowercased(), parts[2])
     }
 
+    /// "<game id> CHAT <token> <percent-encoded text>": one chat line from the friend.
+    /// Older builds see this as not a game message and only show it in the status line.
+    static func parseChatMessage(_ text: String) -> (game: String, token: String, body: String)? {
+        let parts = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(separator: " ", maxSplits: 3, omittingEmptySubsequences: true).map(String.init)
+        guard parts.count == 4, isGameID(parts[0]), parts[1].uppercased() == "CHAT",
+              parts[2].allSatisfy({ $0.isNumber }) else { return nil }
+        let body = cleanChat(parts[3].removingPercentEncoding ?? parts[3])
+        guard !body.isEmpty else { return nil }
+        return (parts[0].lowercased(), parts[2], body)
+    }
+
+    static func outgoingChat(gameID: String, token: String, text: String) -> String {
+        let encoded = text.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? text
+        return "\(gameID) CHAT \(token) \(encoded)"
+    }
+
+    /// Trim a chat line, drop control characters and newlines, limit length.
+    static func cleanChat(_ raw: String) -> String {
+        let filtered = String(raw.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) && !CharacterSet.newlines.contains($0) })
+        return String(filtered.trimmingCharacters(in: .whitespacesAndNewlines).prefix(300))
+    }
+
     static func parseGameMessage(_ text: String) -> IncomingGameMessage {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("{"), let data = trimmed.data(using: .utf8),
@@ -1378,7 +1427,7 @@ final class GameModel: ObservableObject {
         }
         handshakeTicks += 1
         if showNewGameWizard, newGameWizardStep == 1, ownQR == nil, !loadingWizardQR,
-           link.status.hasPrefix("shortMessage ready") {
+           link.identityLoaded {
             loadingWizardQR = true
             link.ownQR { [weak self] data in
                 guard let self else { return }
@@ -1673,6 +1722,64 @@ final class GameModel: ObservableObject {
 
     private var answeredName: Set<String> = []
 
+    /// A real friend is connected (not the built-in computer opponent), so chat can be sent.
+    var canChat: Bool {
+        guard !soloPlay, let opp = opponentMD5?.lowercased(), !opp.isEmpty else { return false }
+        return opp != GameModel.builtInOpponentMD5 && opp != link.identity.lowercased() && gameID != nil
+    }
+
+    /// Forget the chat when a different friend becomes the opponent.
+    func chatFriendChangedIfNeeded() {
+        let opp = opponentMD5?.lowercased()
+        if let c = chatFriend, let opp, c != opp {
+            chatLines = []
+            chatNote = ""
+        }
+        if let opp, !opp.isEmpty { chatFriend = opp }
+    }
+
+    /// Send one chat line to the friend over the same path as game messages (nearby, else relay).
+    func sendChat(_ raw: String) {
+        let body = GameModel.cleanChat(raw)
+        guard !body.isEmpty else { return }
+        guard canChat, let opp = opponentMD5?.lowercased(), let gid = gameID else {
+            chatNote = "Connect a friend to chat."
+            return
+        }
+        chatFriendChangedIfNeeded()
+        let token = String(Int(Date().timeIntervalSince1970 * 1000)) + String(Int.random(in: 100...999))
+        let line = ChatLine(id: "me:" + token, mine: true, who: "You", text: body)
+        chatLines.append(line)
+        chatNote = ""
+        DebugLog.log("CHAT sending to \(opp.prefix(8)) token=\(token)")
+        sendGameText(to: opp, text: GameModel.outgoingChat(gameID: gid, token: token, text: body)) { [weak self] ok, detail in
+            guard let self else { return }
+            if !ok {
+                self.chatNote = "Not delivered: \(detail)"
+                DebugLog.log("CHAT send failed token=\(token): \(detail)")
+            }
+        }
+    }
+
+    func receiveChat(_ body: String, token: String, game: String, senderID: String) {
+        guard !senderID.isEmpty, senderID != link.identity.lowercased(),
+              senderID != GameModel.builtInOpponentMD5 else { return }
+        guard let mine = GameModel.gameID(myID: link.identity, opponentID: senderID), mine == game else {
+            DebugLog.log("CHAT ignored from \(senderID.prefix(8)): not this pair")
+            return
+        }
+        if let opp = opponentMD5?.lowercased(), !opp.isEmpty, opp != senderID, opp != GameModel.builtInOpponentMD5 {
+            DebugLog.log("CHAT ignored from \(senderID.prefix(8)): not the current friend")
+            return
+        }
+        let key = senderID + ":" + token
+        guard !seenChatTokens.contains(key) else { return }
+        seenChatTokens.insert(key)
+        chatLines.append(ChatLine(id: key, mine: false, who: friendDisplayName(senderID), text: body))
+        if chatLines.count > 300 { chatLines.removeFirst(chatLines.count - 300) }
+        DebugLog.log("CHAT received from \(senderID.prefix(8)) token=\(token)")
+    }
+
     func receiveFriendName(_ name: String, game: String, senderID: String) {
         guard !senderID.isEmpty, senderID != link.identity.lowercased(),
               senderID != GameModel.builtInOpponentMD5 else { return }
@@ -1782,6 +1889,8 @@ final class GameModel: ObservableObject {
         }
         myShipsReady = true
         DebugLog.log("READY mine pressed; theirReady=\(theirShipsReady)")
+        // Ships ready: show Their view straight away, even while waiting for the friend.
+        view = .theirs
         showNewGameWizard = false
         if let opp = opponentMD5, !soloPlay { sendHandshake("READY", to: opp) }
         status = friendSetupStatus
@@ -1808,6 +1917,10 @@ final class GameModel: ObservableObject {
         }
         if let reset = GameModel.parseNewGame(text) {
             receiveNewGame(game: reset.game, token: reset.token, senderID: senderID.lowercased())
+            return
+        }
+        if let chat = GameModel.parseChatMessage(text) {
+            receiveChat(chat.body, token: chat.token, game: chat.game, senderID: senderID.lowercased())
             return
         }
         if soloPlay { return }
@@ -2770,6 +2883,76 @@ struct ShipSidebar: View {
     }
 }
 
+/// Chat with the friend, under "Their ships hit" on the right side.
+struct ChatPanel: View {
+    @ObservedObject var model: GameModel
+    @State private var draft = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Divider().overlay(Color.green.opacity(0.4))
+            Text("Chat")
+                .font(.headline)
+                .foregroundStyle(.green)
+            ScrollViewReader { proxy in
+                ScrollView(.vertical) {
+                    LazyVStack(alignment: .leading, spacing: 3) {
+                        if model.chatLines.isEmpty {
+                            Text(model.canChat ? "Type a message to your friend." : "Connect a friend to chat.")
+                                .font(.caption2)
+                                .foregroundStyle(.green.opacity(0.6))
+                        }
+                        ForEach(model.chatLines) { line in
+                            Text((line.mine ? "You" : line.who) + ": " + line.text)
+                                .font(.caption)
+                                .foregroundStyle(line.mine ? Color.green : Color.cyan)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .id(line.id)
+                        }
+                    }
+                    .padding(.trailing, 4)
+                }
+                .onChange(of: model.chatLines.count) { _ in
+                    if let last = model.chatLines.last {
+                        withAnimation { proxy.scrollTo(last.id, anchor: .bottom) }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color.green.opacity(0.05))
+            .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.green.opacity(0.3), lineWidth: 1))
+            if !model.chatNote.isEmpty {
+                Text(model.chatNote)
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .lineLimit(2)
+            }
+            HStack(spacing: 4) {
+                TextField("Message", text: $draft)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption)
+                    .onSubmit { send() }
+                Button("Send") { send() }
+                    .controlSize(.small)
+                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            .disabled(!model.canChat)
+        }
+        .padding(6)
+        .frame(width: 180)
+        .background(Color.black)
+        .onAppear { model.chatFriendChangedIfNeeded() }
+    }
+
+    private func send() {
+        let text = draft
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        model.sendChat(text)
+        if model.canChat { draft = "" }
+    }
+}
+
 struct EnemySidebar: View {
     @ObservedObject var model: GameModel
     let shipImages: [ShipKind: NSImage]
@@ -3033,6 +3216,11 @@ struct ContentView: View {
                 let big = min(centerWidth - 12, geo.size.height - 12)
                 let small = min(sidebar - 16, geo.size.height - 16)
                 let mineActive = model.view == .mine
+                // Chat sits at the bottom of the right column, under "Their ships hit".
+                // On My view the small Their radar moves up into the space above the chat.
+                let chatHeight = min(190, max(110, geo.size.height * 0.34))
+                let rightFree = max(0, geo.size.height - chatHeight)
+                let smallRight = min(sidebar - 16, rightFree - 8)
                 ZStack(alignment: .topLeading) {
                     HStack(alignment: .top, spacing: 0) {
                         ZStack(alignment: .topLeading) {
@@ -3043,11 +3231,19 @@ struct ContentView: View {
                         }
                         .frame(width: sidebar)
                         Spacer(minLength: 0)
-                        ZStack(alignment: .topLeading) {
-                            Color.black
-                            if model.view == .theirs {
-                                EnemySidebar(model: model, shipImages: shipImages)
+                        VStack(spacing: 0) {
+                            ZStack(alignment: .topLeading) {
+                                Color.black
+                                if model.view == .theirs {
+                                    ScrollView(.vertical, showsIndicators: false) {
+                                        EnemySidebar(model: model, shipImages: shipImages)
+                                    }
+                                }
                             }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                            .clipped()
+                            ChatPanel(model: model)
+                                .frame(height: chatHeight)
                         }
                         .frame(width: sidebar)
                     }
@@ -3065,9 +3261,9 @@ struct ContentView: View {
                         board: .theirs,
                         active: !mineActive,
                         big: big,
-                        small: small,
+                        small: mineActive ? smallRight : small,
                         x: mineActive ? geo.size.width - sidebar / 2 : sidebar + centerWidth / 2,
-                        y: geo.size.height / 2
+                        y: mineActive ? rightFree / 2 : geo.size.height / 2
                     )
                 }
                 .animation(.easeInOut(duration: 0.45), value: model.view)
@@ -3585,8 +3781,33 @@ final class SpriteStore: ObservableObject {
     }
 }
 
+/// Lets Cmd-Q always quit. AppKit refuses to quit while a sheet is attached to a window
+/// ("App termination blocked by modal sheet"). When shortMessage lost the relay, the
+/// "Starting shortMessage" overlay covered the New Game sheet, so its Done button could not be
+/// reached and only Force Quit closed the app. Quit now closes any open sheet or modal panel first.
+final class BattleshipAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if let modal = sender.modalWindow {
+            sender.abortModal()
+            modal.orderOut(nil)
+        }
+        for window in sender.windows {
+            while let sheet = window.attachedSheet {
+                window.endSheet(sheet)
+                sheet.orderOut(nil)
+            }
+        }
+        return .terminateNow
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        true
+    }
+}
+
 @main
 struct BattleshipRadarApp: App {
+    @NSApplicationDelegateAdaptor(BattleshipAppDelegate.self) private var appDelegate
     @StateObject private var sprites = SpriteStore()
 
     var body: some Scene {

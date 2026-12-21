@@ -33,6 +33,7 @@
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
+#include <poll.h>
 
 #if defined(__APPLE__)
 #include <CommonCrypto/CommonCryptor.h>
@@ -893,6 +894,32 @@ static int http_response_complete(const buf *in) {
     return in->n >= hlen + (size_t)clen;
 }
 
+/* connect() with a time limit. A plain blocking connect waits for the kernel timeout
+   (net.inet.tcp.keepinit, 75 s) when the SYN gets no answer, so one unreachable relay
+   stalled the long poll, and the sends queued behind it, for more than a minute. */
+static int connect_bounded(int fd, const struct sockaddr *addr, socklen_t len, double seconds) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) return connect(fd, addr, len);
+    int rc = connect(fd, addr, len);
+    if (rc != 0 && errno == EINPROGRESS) {
+        struct pollfd p; p.fd = fd; p.events = POLLOUT; p.revents = 0;
+        int pr;
+        do { pr = poll(&p, 1, (int)(seconds * 1000)); } while (pr < 0 && errno == EINTR);
+        if (pr > 0) {
+            int err = 0; socklen_t el = sizeof err;
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) == 0 && err == 0) rc = 0;
+            else { errno = err ? err : ECONNREFUSED; rc = -1; }
+        } else {
+            errno = pr == 0 ? ETIMEDOUT : errno;
+            rc = -1;
+        }
+    }
+    int saved = errno;
+    fcntl(fd, F_SETFL, flags);
+    errno = saved;
+    return rc;
+}
+
 static int http_request(const char *base, const char *method, const char *path,
                         const char *ctype, const unsigned char *body, size_t body_len,
                         double timeout_s, http_resp *resp, char err[256]) {
@@ -919,7 +946,7 @@ static int http_request(const char *base, const char *method, const char *path,
     for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
         fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if (fd < 0) continue;
-        if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) break;
+        if (connect_bounded(fd, ai->ai_addr, ai->ai_addrlen, 8.0) == 0) break;
         close(fd); fd = -1;
     }
     freeaddrinfo(res);
