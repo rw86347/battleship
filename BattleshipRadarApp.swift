@@ -223,8 +223,8 @@ final class GameModel: ObservableObject {
     @Published var friendNameDraft = ""
     @Published var opponentMD5: String? = UserDefaults.standard.string(forKey: "opponentMD5")
 
-    /// Friend chat: messages typed here and received from the friend, oldest first. Not saved.
-    struct ChatLine: Identifiable, Equatable {
+    /// Friend chat: messages typed here and received from the friend, oldest first. Saved in board.json.
+    struct ChatLine: Identifiable, Equatable, Codable {
         let id: String
         let mine: Bool
         let who: String
@@ -263,11 +263,18 @@ final class GameModel: ObservableObject {
     let nearby = NearbyLink()
     private var nearbyStarted = false
 
+    /// Optional transport hook for automated tests. Nil in normal app runs.
+    var outgoingTextHook: ((_ to: String, _ text: String, _ completion: @escaping (Bool, String) -> Void) -> Void)? = nil
+
     /// Sends a game message. If the other computer was found nearby with Bonjour, the
     /// message goes directly over the local network; otherwise (or if the local send is
     /// not acknowledged) it goes through the shortMessage relay as before.
     func sendGameText(to md5: String, text: String, completion: @escaping (Bool, String) -> Void) {
         DebugLog.log("OUT to=\(md5.prefix(8)) text=\(text) | \(debugState())")
+        if let hook = outgoingTextHook {
+            hook(md5, text, completion)
+            return
+        }
         nearby.send(to: md5, text: text) { [weak self] delivered, mid in
             guard let self else { return }
             if delivered {
@@ -277,6 +284,102 @@ final class GameModel: ObservableObject {
             let relayText = mid.isEmpty ? text : NearbyEnvelope.wrap(text, mid: mid)
             self.link.sendText(to: md5, text: relayText, completion: completion)
         }
+    }
+
+    // MARK: numbered packets (protocol 3+)
+
+    struct SavedPacket: Codable, Equatable {
+        var seq: Int
+        var text: String
+    }
+
+    /// Outbound numbered packet stream for the current friend.
+    var packetOutPeerID: String? = nil
+    var packetOutEpoch: UInt64 = 0
+    var packetOutSeq: Int = 0
+    var packetSent: [Int: String] = [:]
+    /// Inbound numbered packet stream from the current friend.
+    var packetInPeerID: String? = nil
+    var packetInEpoch: UInt64 = 0
+    var packetInNextSeq: Int = 1
+    var packetInBuffer: [Int: String] = [:]
+
+    private var sentShipReports: Set<String> = []
+    private var sentReliableHandshakes: Set<String> = []
+    private var lastReliableNameSent: (peer: String, name: String)? = nil
+    private var lastPacketSyncSent = Date.distantPast
+    private var lastPacketReqSent = Date.distantPast
+    private var lastPacketReqKey = ""
+    private var resumedAfterIdentity = false
+
+    func nextPacketEpoch() -> UInt64 {
+        let now = UInt64(Date().timeIntervalSince1970 * 1000)
+        return max(packetOutEpoch + 1, now)
+    }
+
+    /// True once we know this friend understands numbered packets (protocol 3+).
+    func peerSupportsPackets(_ md5: String) -> Bool {
+        (friendProtoVersions[md5.lowercased()] ?? 0) >= 3
+    }
+
+    /// Numbers a stateful friend-game message, saves it for retransmission on REQ,
+    /// and sends it wrapped in PKT when the friend supports protocol 3+ (or plain for older builds).
+    func sendReliableGameText(to md5: String, text: String, completion: @escaping (Bool, String) -> Void) {
+        let target = md5.lowercased()
+        guard target != GameModel.builtInOpponentMD5,
+              let gid = GameModel.gameID(myID: link.identity, opponentID: target) else {
+            sendGameText(to: md5, text: text, completion: completion)
+            return
+        }
+        if packetOutPeerID != target || packetOutEpoch == 0 {
+            packetOutPeerID = target
+            packetOutEpoch = nextPacketEpoch()
+            packetOutSeq = 0
+            packetSent = [:]
+        }
+        packetOutSeq += 1
+        let seq = packetOutSeq
+        packetSent[seq] = text
+        if packetSent.count > 1000 {
+            let overflow = packetSent.count - 1000
+            for oldKey in packetSent.keys.sorted().prefix(overflow) {
+                packetSent.removeValue(forKey: oldKey)
+            }
+        }
+        save()
+        if peerSupportsPackets(target) {
+            let wire = GameModel.outgoingPacket(gameID: gid, epoch: packetOutEpoch, seq: seq, payload: text)
+            sendGameText(to: target, text: wire, completion: completion)
+        } else {
+            sendGameText(to: target, text: text, completion: completion)
+        }
+    }
+
+    func sendPacketSync(to md5: String, force: Bool = false) {
+        let target = md5.lowercased()
+        guard peerSupportsPackets(target),
+              packetOutPeerID == target, packetOutEpoch > 0, packetOutSeq > 0,
+              let gid = GameModel.gameID(myID: link.identity, opponentID: target) else { return }
+        if !force, Date().timeIntervalSince(lastPacketSyncSent) < 4.0 { return }
+        lastPacketSyncSent = Date()
+        let wire = GameModel.outgoingPacketSync(gameID: gid, epoch: packetOutEpoch, lastSeq: packetOutSeq)
+        sendGameText(to: target, text: wire) { _, _ in }
+    }
+
+    func requestMissingPackets(from md5: String, epoch: UInt64, upTo targetSeq: Int, force: Bool = false) {
+        let target = md5.lowercased()
+        guard targetSeq >= packetInNextSeq,
+              let gid = GameModel.gameID(myID: link.identity, opponentID: target) else { return }
+        let missing = (packetInNextSeq...targetSeq).filter { packetInBuffer[$0] == nil }
+        guard !missing.isEmpty else { return }
+        let batch = Array(missing.prefix(20))
+        let reqKey = "\(target):\(epoch):\(batch.map(String.init).joined(separator: ","))"
+        if !force, reqKey == lastPacketReqKey, Date().timeIntervalSince(lastPacketReqSent) < 1.5 { return }
+        lastPacketReqKey = reqKey
+        lastPacketReqSent = Date()
+        DebugLog.log("PKT gap from=\(target.prefix(8)) epoch=\(epoch) missing=\(batch.map(String.init).joined(separator: ","))")
+        let wire = GameModel.outgoingPacketRequest(gameID: gid, epoch: epoch, seqs: batch)
+        sendGameText(to: target, text: wire) { _, _ in }
     }
 
     /// Starts Bonjour once shortMessage has loaded this computer's id.
@@ -303,6 +406,9 @@ final class GameModel: ObservableObject {
         var gameStarted: Bool?
         var turnID: String?
         var pendingShotCell: String?
+        var queuedShotCell: String?
+        var lastAnswerSent: String?
+        var opponentMD5: String?
         var soloPlay: Bool?
         var computerShips: [PlacedShip]?
         var awaitingFriendConnection: Bool?
@@ -315,6 +421,19 @@ final class GameModel: ObservableObject {
         var knownEnemyShips: [PlacedShip]?
         var shotsFiredCells: [String]?
         var shotsReceivedCells: [String]?
+        var chatLines: [ChatLine]?
+        var seenChatTokens: [String]?
+        var chatFriend: String?
+        var friendProtoVersions: [String: Int]?
+        var sentShipReports: [String]?
+        var packetOutPeerID: String?
+        var packetOutEpoch: UInt64?
+        var packetOutSeq: Int?
+        var packetSent: [SavedPacket]?
+        var packetInPeerID: String?
+        var packetInEpoch: UInt64?
+        var packetInNextSeq: Int?
+        var packetInBuffer: [SavedPacket]?
     }
 
     init() {
@@ -328,9 +447,31 @@ final class GameModel: ObservableObject {
             turnID = saved.turnID
             coinFirstID = saved.coinFirstID
             pendingShotCell = saved.pendingShotCell
+            queuedShotCell = saved.queuedShotCell
+            lastAnswerSent = saved.lastAnswerSent
+            if let savedOpp = saved.opponentMD5, !savedOpp.isEmpty {
+                opponentMD5 = savedOpp
+            }
             soloPlay = saved.soloPlay ?? false
             computerShips = saved.computerShips ?? []
             knownEnemyShips = saved.knownEnemyShips ?? []
+            if let lines = saved.chatLines { chatLines = lines }
+            if let tokens = saved.seenChatTokens { seenChatTokens = Set(tokens) }
+            if let cf = saved.chatFriend { chatFriend = cf }
+            if let protos = saved.friendProtoVersions { friendProtoVersions = protos }
+            if let reports = saved.sentShipReports { sentShipReports = Set(reports) }
+            packetOutPeerID = saved.packetOutPeerID
+            packetOutEpoch = saved.packetOutEpoch ?? 0
+            packetOutSeq = saved.packetOutSeq ?? 0
+            if let sent = saved.packetSent {
+                packetSent = Dictionary(uniqueKeysWithValues: sent.map { ($0.seq, $0.text) })
+            }
+            packetInPeerID = saved.packetInPeerID
+            packetInEpoch = saved.packetInEpoch ?? 0
+            packetInNextSeq = max(1, saved.packetInNextSeq ?? 1)
+            if let buf = saved.packetInBuffer {
+                packetInBuffer = Dictionary(uniqueKeysWithValues: buf.map { ($0.seq, $0.text) })
+            }
             if let fired = saved.shotsFiredCells, let received = saved.shotsReceivedCells {
                 shotsFiredCells = fired
                 shotsReceivedCells = received
@@ -362,19 +503,76 @@ final class GameModel: ObservableObject {
                 status = "Waiting for your friend. Export your QR PNG, or import the image your friend sent."
             } else if friendSetup && !gameStarted {
                 status = friendSetupStatus
+                if myShipsReady { view = .theirs }
+            } else if gameStarted {
+                if let end = endMessage {
+                    status = end
+                } else if let pending = pendingShotCell {
+                    status = "Waiting for result of \(pending)…"
+                } else {
+                    status = "Resuming game…"
+                }
             }
         }
         selectedShip = ShipKind.allCases.first { k in !ships.contains { $0.kind == k } }
     }
 
+    /// Refreshes view/status and kicks off protocol + packet sync once our identity is known after restart.
+    func resumeRestoredGameIfNeeded() {
+        guard !resumedAfterIdentity, !link.identity.isEmpty else { return }
+        resumedAfterIdentity = true
+        if gameStarted {
+            if let end = endMessage {
+                status = end
+            } else if let pending = pendingShotCell {
+                status = "Waiting for result of \(pending)…"
+                view = .theirs
+            } else if turnID != nil {
+                view = isMyTurn ? .theirs : .mine
+                status = isMyTurn ? "Your turn." : "Their turn."
+            }
+        } else if friendSetup && myShipsReady {
+            view = .theirs
+            status = friendSetupStatus
+        }
+        if !soloPlay, friendSetup || awaitingFriendConnection || gameStarted,
+           let opp = opponentMD5?.lowercased(), opp != GameModel.builtInOpponentMD5,
+           opp != link.identity.lowercased() {
+            sendProtoVersion(to: opp, force: true)
+            if peerSupportsPackets(opp) {
+                sendPacketSync(to: opp, force: true)
+                if let maxBuf = packetInBuffer.keys.max(), maxBuf >= packetInNextSeq {
+                    requestMissingPackets(from: opp, epoch: packetInEpoch, upTo: maxBuf - 1, force: true)
+                }
+            }
+            if pendingShotCell != nil || gameStarted {
+                sendHeartbeatIfNeeded()
+            }
+        }
+    }
+
     func save() {
         logEndDecisionIfChanged()
-        let saved = Saved(ships: ships, myMarks: myMarks, theirMarks: theirMarks, enemyShips: enemyShips, gameStarted: gameStarted, turnID: turnID, pendingShotCell: pendingShotCell, soloPlay: soloPlay, computerShips: computerShips,
-                   awaitingFriendConnection: awaitingFriendConnection, friendSetup: friendSetup,
-                   myShipsReady: myShipsReady, theirShipsReady: theirShipsReady,
-                   friendWizardOpen: showNewGameWizard && newGameWizardStep == 1 && awaitingFriendConnection,
-                   coinFirstID: coinFirstID, knownEnemyShips: knownEnemyShips,
-                   shotsFiredCells: shotsFiredCells, shotsReceivedCells: shotsReceivedCells)
+        let sentList = packetSent.keys.sorted().compactMap { k in packetSent[k].map { SavedPacket(seq: k, text: $0) } }
+        let bufList = packetInBuffer.keys.sorted().compactMap { k in packetInBuffer[k].map { SavedPacket(seq: k, text: $0) } }
+        let saved = Saved(
+            ships: ships, myMarks: myMarks, theirMarks: theirMarks, enemyShips: enemyShips,
+            gameStarted: gameStarted, turnID: turnID, pendingShotCell: pendingShotCell,
+            queuedShotCell: queuedShotCell, lastAnswerSent: lastAnswerSent, opponentMD5: opponentMD5,
+            soloPlay: soloPlay, computerShips: computerShips,
+            awaitingFriendConnection: awaitingFriendConnection, friendSetup: friendSetup,
+            myShipsReady: myShipsReady, theirShipsReady: theirShipsReady,
+            friendWizardOpen: showNewGameWizard && newGameWizardStep == 1 && awaitingFriendConnection,
+            coinFirstID: coinFirstID, knownEnemyShips: knownEnemyShips,
+            shotsFiredCells: shotsFiredCells, shotsReceivedCells: shotsReceivedCells,
+            chatLines: chatLines, seenChatTokens: Array(seenChatTokens.suffix(500)), chatFriend: chatFriend,
+            friendProtoVersions: friendProtoVersions, sentShipReports: Array(sentShipReports),
+            packetOutPeerID: packetOutPeerID, packetOutEpoch: packetOutEpoch, packetOutSeq: packetOutSeq,
+            packetSent: sentList, packetInPeerID: packetInPeerID, packetInEpoch: packetInEpoch,
+            packetInNextSeq: packetInNextSeq, packetInBuffer: bufList
+        )
+        let dir = saveURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         if let data = try? JSONEncoder().encode(saved) {
             try? data.write(to: saveURL, options: .atomic)
         }
@@ -399,6 +597,7 @@ final class GameModel: ObservableObject {
             if !self.shortMessageStarted, self.link.identityLoaded {
                 self.shortMessageStarted = true
                 DebugLog.log("shortMessage identity loaded; startup overlay closed")
+                self.resumeRestoredGameIfNeeded()
             }
             let relayProblem = self.link.relayProblem
             if relayProblem != self.lastLoggedRelayProblem {
@@ -514,10 +713,13 @@ final class GameModel: ObservableObject {
             setTurn(mine: false)
             status = "Firing at \(name)…"
             save()
-            sendGameText(to: opp, text: payload) { [weak self] ok, detail in
+            let willRetryViaPackets = peerSupportsPackets(opp)
+            sendReliableGameText(to: opp, text: payload) { [weak self] ok, detail in
                 guard let self else { return }
                 if ok {
                     self.status = "Fired at \(name). Waiting for result — their turn."
+                } else if willRetryViaPackets {
+                    self.status = "Shot at \(name) queued — will resend when reconnected (\(detail))."
                 } else {
                     if self.pendingShotCell == name {
                         self.pendingShotCell = nil
@@ -602,8 +804,12 @@ final class GameModel: ObservableObject {
         resetForNewGame()
         if tellFriend, let friend, let gid {
             let token = String(Int(Date().timeIntervalSince1970 * 1000))
-            pendingNewGame = (friend, "\(gid) NEWGAME \(token)", Date().addingTimeInterval(60))
-            sendPendingNewGame()
+            let text = "\(gid) NEWGAME \(token)"
+            sendReliableGameText(to: friend, text: text) { ok, detail in
+                DebugLog.log("NEWGAME initial send result ok=\(ok) \(detail)")
+            }
+            pendingNewGame = (friend, text, Date().addingTimeInterval(60))
+            lastNewGameSend = Date()
         }
     }
 
@@ -611,7 +817,7 @@ final class GameModel: ObservableObject {
     private var lastNewGameSend = Date.distantPast
 
     /// Sends the pending NEWGAME, repeating every 3 seconds for up to 60 seconds in case it is lost.
-    /// Stops once the friend answers with CONNECT or READY, or a new game has started here.
+    /// For protocol 3+ peers, SYNC/REQ handles recovery; repeats stay unnumbered for older builds.
     func sendPendingNewGame() {
         guard let p = pendingNewGame else { return }
         if Date() > p.until || gameStarted {
@@ -621,6 +827,10 @@ final class GameModel: ObservableObject {
         }
         guard Date().timeIntervalSince(lastNewGameSend) >= 3 else { return }
         lastNewGameSend = Date()
+        if peerSupportsPackets(p.friend) {
+            sendPacketSync(to: p.friend, force: true)
+            return
+        }
         sendGameText(to: p.friend, text: p.text) { ok, detail in
             DebugLog.log("NEWGAME send result ok=\(ok) \(detail)")
         }
@@ -659,12 +869,12 @@ final class GameModel: ObservableObject {
         }
         DebugLog.log("NEWGAME received from \(senderID.prefix(8)) token=\(token); resetting | \(debugState())")
         pendingNewGame = nil
-        resetForNewGame()
+        resetForNewGame(preserveIncomingStream: true)
         status = "Your friend started a new game. Choose the computer or a friend."
         save()
     }
 
-    private func resetForNewGame() {
+    private func resetForNewGame(preserveIncomingStream: Bool = false) {
         awaitingFriendConnection = false
         friendSetup = false
         myShipsReady = false
@@ -673,10 +883,21 @@ final class GameModel: ObservableObject {
         theirMarks = [:]
         pendingShotCell = nil
         queuedShotCell = nil
+        lastAnswerSent = nil
         enemyShips = [:]
         knownEnemyShips = []
         shotsFiredCells = []
         shotsReceivedCells = []
+        sentShipReports = []
+        sentReliableHandshakes = []
+        packetOutEpoch = nextPacketEpoch()
+        packetOutSeq = 0
+        packetSent = [:]
+        if !preserveIncomingStream {
+            packetInEpoch = 0
+            packetInNextSeq = 1
+            packetInBuffer = [:]
+        }
         gameStarted = false
         turnID = nil
         coinFirstID = nil
@@ -814,7 +1035,7 @@ final class GameModel: ObservableObject {
     }
 
     /// Tells the friend where each of my sunk ships is, so it can be drawn under the fires on their Their view.
-    func sendMySunkShips(to md5: String, answering cell: (row: Int, col: Int)? = nil) {
+    func sendMySunkShips(to md5: String, answering cell: (row: Int, col: Int)? = nil, forceLegacyRepeat: Bool = false) {
         guard !soloPlay, friendSetup, let gid = gameID, !md5.isEmpty else { return }
         for ship in ships {
             let hits = ship.cells.filter { myMarks[key(row: $0.row, col: $0.col)] == .hit }.count
@@ -826,15 +1047,20 @@ final class GameModel: ObservableObject {
                 // Only the kind, so the friend's right sidebar can show it as hit without revealing where it is.
                 text = "\(gid) SHIPHIT \(ship.kind.rawValue.uppercased()) HIT"
             }
-            sendGameText(to: md5, text: text) { _, _ in }
+            if !sentShipReports.contains(text) {
+                sentShipReports.insert(text)
+                sendReliableGameText(to: md5, text: text) { _, _ in }
+            } else if forceLegacyRepeat && !peerSupportsPackets(md5) {
+                sendGameText(to: md5, text: text) { _, _ in }
+            }
         }
     }
 
-    /// Catch-up: resend my sunk ships now and then, so a friend who missed the report still gets it.
+    /// Catch-up: resend my sunk ships now and then for older builds (protocol 3+ uses numbered packet recovery).
     func resendMySunkShipsIfNeeded() {
         guard !soloPlay, friendSetup, gameStarted, let opp = opponentMD5,
               opp.lowercased() != GameModel.builtInOpponentMD5 else { return }
-        sendMySunkShips(to: opp)
+        sendMySunkShips(to: opp, forceLegacyRepeat: true)
     }
 
     func recordEnemySunk(kindName: String, cellText: String, horizontal: Bool) {
@@ -1155,8 +1381,71 @@ final class GameModel: ObservableObject {
     }
 
     /// Protocol version of this build. Sent as "<game id> PROTO <version>".
-    /// Builds before this one never send PROTO, so a friend who never sends it runs an older protocol.
-    static let protocolVersion = 2
+    /// Version 3 adds numbered packets (PKT), missing-packet requests (REQ), and sequence sync (SYNC).
+    /// Older builds still receive plain messages when they have not advertised protocol 3+.
+    static let protocolVersion = 3
+
+    /// "<game id> PKT <epoch> <seq> <payload>"
+    struct Packet: Equatable {
+        var game: String
+        var epoch: UInt64
+        var seq: Int
+        var payload: String
+    }
+
+    static func outgoingPacket(gameID: String, epoch: UInt64, seq: Int, payload: String) -> String {
+        "\(gameID) PKT \(epoch) \(seq) \(payload)"
+    }
+
+    static func parsePacket(_ text: String) -> Packet? {
+        let parts = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(separator: " ", maxSplits: 4, omittingEmptySubsequences: true).map(String.init)
+        guard parts.count == 5, isGameID(parts[0]), parts[1].uppercased() == "PKT",
+              let epoch = UInt64(parts[2]), epoch > 0,
+              let seq = Int(parts[3]), seq > 0, !parts[4].isEmpty else { return nil }
+        return Packet(game: parts[0].lowercased(), epoch: epoch, seq: seq, payload: parts[4])
+    }
+
+    /// "<game id> REQ <epoch> <seq1,seq2,...>"
+    struct PacketRequest: Equatable {
+        var game: String
+        var epoch: UInt64
+        var seqs: [Int]
+    }
+
+    static func outgoingPacketRequest(gameID: String, epoch: UInt64, seqs: [Int]) -> String {
+        "\(gameID) REQ \(epoch) \(seqs.map(String.init).joined(separator: ","))"
+    }
+
+    static func parsePacketRequest(_ text: String) -> PacketRequest? {
+        let parts = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(separator: " ", omittingEmptySubsequences: true).map(String.init)
+        guard parts.count == 4, isGameID(parts[0]), parts[1].uppercased() == "REQ",
+              let epoch = UInt64(parts[2]), epoch > 0 else { return nil }
+        let seqs = parts[3].split(separator: ",").compactMap { Int($0) }.filter { $0 > 0 }
+        guard !seqs.isEmpty else { return nil }
+        return PacketRequest(game: parts[0].lowercased(), epoch: epoch, seqs: seqs)
+    }
+
+    /// "<game id> SYNC <epoch> <lastSentSeq>"
+    struct PacketSync: Equatable {
+        var game: String
+        var epoch: UInt64
+        var lastSeq: Int
+    }
+
+    static func outgoingPacketSync(gameID: String, epoch: UInt64, lastSeq: Int) -> String {
+        "\(gameID) SYNC \(epoch) \(lastSeq)"
+    }
+
+    static func parsePacketSync(_ text: String) -> PacketSync? {
+        let parts = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(separator: " ", omittingEmptySubsequences: true).map(String.init)
+        guard parts.count == 4, isGameID(parts[0]), parts[1].uppercased() == "SYNC",
+              let epoch = UInt64(parts[2]), epoch > 0,
+              let lastSeq = Int(parts[3]), lastSeq >= 0 else { return nil }
+        return PacketSync(game: parts[0].lowercased(), epoch: epoch, lastSeq: lastSeq)
+    }
 
     /// "<game id> PROTO <version>"
     static func parseProto(_ text: String) -> (game: String, version: Int)? {
@@ -1338,7 +1627,7 @@ final class GameModel: ObservableObject {
             status = "Coin toss: your friend shoots first."
         }
         if announce, let opp = opponentMD5 {
-            sendGameText(to: opp, text: "\(gid) FIRST \(first)") { _, _ in }
+            sendReliableGameText(to: opp, text: "\(gid) FIRST \(first)") { _, _ in }
         }
         save()
     }
@@ -1405,14 +1694,25 @@ final class GameModel: ObservableObject {
         return "\(who.map { "Connected to \($0)" } ?? "Friend connected"). Set up your ships, then press Ships ready. Play starts when you both are ready."
     }
 
-    private func sendHandshake(_ kind: String, to md5: String) {
+    private func sendHandshake(_ kind: String, to md5: String, reliable: Bool = true) {
         guard let gid = GameModel.gameID(myID: link.identity, opponentID: md5) else {
             pendingHandshake.append((kind, md5))
             return
         }
-        sendGameText(to: md5, text: "\(gid) \(kind)") { [weak self] ok, detail in
-            guard let self, !ok else { return }
-            self.qrStatus = "Could not send \(kind) to your friend: \(detail)"
+        let target = md5.lowercased()
+        let text = "\(gid) \(kind)"
+        let key = target + ":" + kind
+        if reliable && !sentReliableHandshakes.contains(key) {
+            sentReliableHandshakes.insert(key)
+            sendReliableGameText(to: target, text: text) { [weak self] ok, detail in
+                guard let self, !ok else { return }
+                self.qrStatus = "Could not send \(kind) to your friend: \(detail)"
+            }
+        } else {
+            sendGameText(to: target, text: text) { [weak self] ok, detail in
+                guard let self, !ok else { return }
+                self.qrStatus = "Could not send \(kind) to your friend: \(detail)"
+            }
         }
     }
     private var pendingHandshake: [(String, String)] = []
@@ -1439,21 +1739,19 @@ final class GameModel: ObservableObject {
             }
         }
         if handshakeTicks % 5 == 0, friendSetup, !gameStarted, !theirShipsReady, !myShipsReady,
-           let opp = opponentMD5, opp != GameModel.builtInOpponentMD5 {
-            sendHandshake("CONNECT", to: opp)
+           let opp = opponentMD5, opp != GameModel.builtInOpponentMD5, !peerSupportsPackets(opp) {
+            sendHandshake("CONNECT", to: opp, reliable: false)
         }
-        // Once I pressed Ships ready, keep repeating READY every 5 s until the friend has shown
-        // they are in the game (a shot, an answer or a sunk-ship report). Before, READY was repeated
-        // only while the friend was not yet known to be ready, so if the friend was ready first and
-        // my single READY was lost, nothing retried it except the 15 s heartbeat.
+        // Once I pressed Ships ready, keep repeating READY for older builds until the friend has shown
+        // they are in the game (protocol 3+ peers recover READY through numbered packets + SYNC/REQ).
         if handshakeTicks % 5 == 0, friendSetup, !soloPlay, myShipsReady,
            !friendShowedInGame,
-           let opp = opponentMD5, opp != GameModel.builtInOpponentMD5 {
-            sendHandshake("READY", to: opp)
+           let opp = opponentMD5, opp != GameModel.builtInOpponentMD5, !peerSupportsPackets(opp) {
+            sendHandshake("READY", to: opp, reliable: false)
         }
         if handshakeTicks % 5 == 0, friendSetup, !soloPlay, gameStarted,
            let coin = coinFirstID, iTossTheCoin, myMarks.isEmpty, theirMarks.isEmpty,
-           let opp = opponentMD5, let gid = gameID {
+           let opp = opponentMD5, let gid = gameID, !peerSupportsPackets(opp) {
             sendGameText(to: opp, text: "\(gid) FIRST \(coin)") { _, _ in }
         }
         if handshakeTicks % 50 == 0 { resendMySunkShipsIfNeeded() }
@@ -1462,6 +1760,14 @@ final class GameModel: ObservableObject {
             sendHeartbeatIfNeeded()
             // Also correct locally, so a turn that drifted is fixed even if no heartbeat arrives.
             if pendingShotCell == nil { correctTurnFromShots() }
+        }
+        if !soloPlay, friendSetup || awaitingFriendConnection || gameStarted,
+           let opp = opponentMD5?.lowercased(), opp != GameModel.builtInOpponentMD5,
+           opp != link.identity.lowercased(), peerSupportsPackets(opp) {
+            sendPacketSync(to: opp)
+            if packetInPeerID == opp, let maxBuf = packetInBuffer.keys.max(), maxBuf >= packetInNextSeq {
+                requestMissingPackets(from: opp, epoch: packetInEpoch, upTo: maxBuf - 1)
+            }
         }
     }
     private var handshakeTicks = 0
@@ -1505,9 +1811,9 @@ final class GameModel: ObservableObject {
         firstHeardFromFriend[senderID] = Date()
     }
 
-    /// Sends "<game id> PROTO <version>" at most every 10 seconds. Older builds show it as a plain message and ignore it.
-    func sendProtoVersion(to opp: String) {
-        guard Date().timeIntervalSince(lastProtoSent) >= 10,
+    /// Sends "<game id> PROTO <version>" at most every 10 seconds (or immediately when forced).
+    func sendProtoVersion(to opp: String, force: Bool = false) {
+        guard (force || Date().timeIntervalSince(lastProtoSent) >= 10),
               let gid = GameModel.gameID(myID: link.identity, opponentID: opp) else { return }
         lastProtoSent = Date()
         sendGameText(to: opp, text: "\(gid) PROTO \(GameModel.protocolVersion)") { _, _ in }
@@ -1520,9 +1826,17 @@ final class GameModel: ObservableObject {
             return
         }
         noteHeardFromFriend(senderID)
-        if friendProtoVersions[senderID] != version {
+        let changed = friendProtoVersions[senderID] != version
+        if changed {
             friendProtoVersions[senderID] = version
             DebugLog.log("PROTO from \(senderID.prefix(8)): friend version \(version), mine \(GameModel.protocolVersion)\(version == GameModel.protocolVersion ? " (match)" : " (MISMATCH)")")
+            save()
+        }
+        if version >= 3 {
+            if changed || Date().timeIntervalSince(lastProtoSent) >= 2 {
+                sendProtoVersion(to: senderID, force: true)
+            }
+            sendPacketSync(to: senderID, force: changed)
         }
     }
 
@@ -1717,7 +2031,13 @@ final class GameModel: ObservableObject {
         if sentNameTo != opp { sentNameTo = opp; nameSends = 0 }
         guard force || nameSends < 3 else { return }
         nameSends += 1
-        sendGameText(to: opp, text: GameModel.outgoingName(gameID: gid, name: myName)) { _, _ in }
+        let text = GameModel.outgoingName(gameID: gid, name: myName)
+        if lastReliableNameSent?.peer != opp || lastReliableNameSent?.name != myName {
+            lastReliableNameSent = (opp, myName)
+            sendReliableGameText(to: opp, text: text) { _, _ in }
+        } else if !peerSupportsPackets(opp) {
+            sendGameText(to: opp, text: text) { _, _ in }
+        }
     }
 
     private var answeredName: Set<String> = []
@@ -1752,10 +2072,11 @@ final class GameModel: ObservableObject {
         chatLines.append(line)
         chatNote = ""
         DebugLog.log("CHAT sending to \(opp.prefix(8)) token=\(token)")
-        sendGameText(to: opp, text: GameModel.outgoingChat(gameID: gid, token: token, text: body)) { [weak self] ok, detail in
+        let willRetryViaPackets = peerSupportsPackets(opp)
+        sendReliableGameText(to: opp, text: GameModel.outgoingChat(gameID: gid, token: token, text: body)) { [weak self] ok, detail in
             guard let self else { return }
             if !ok {
-                self.chatNote = "Not delivered: \(detail)"
+                self.chatNote = willRetryViaPackets ? "Queued — will resend when reconnected." : "Not delivered: \(detail)"
                 DebugLog.log("CHAT send failed token=\(token): \(detail)")
             }
         }
@@ -1775,9 +2096,11 @@ final class GameModel: ObservableObject {
         let key = senderID + ":" + token
         guard !seenChatTokens.contains(key) else { return }
         seenChatTokens.insert(key)
+        chatFriend = senderID
         chatLines.append(ChatLine(id: key, mine: false, who: friendDisplayName(senderID), text: body))
         if chatLines.count > 300 { chatLines.removeFirst(chatLines.count - 300) }
         DebugLog.log("CHAT received from \(senderID.prefix(8)) token=\(token)")
+        save()
     }
 
     func receiveFriendName(_ name: String, game: String, senderID: String) {
@@ -1800,7 +2123,7 @@ final class GameModel: ObservableObject {
         // Reply with my own name once per friend, so both sides learn each other's names.
         if !answeredName.contains(senderID), !myName.isEmpty {
             answeredName.insert(senderID)
-            sendGameText(to: senderID, text: GameModel.outgoingName(gameID: game, name: myName)) { _, _ in }
+            sendMyNameIfNeeded(force: true)
         }
     }
 
@@ -1825,6 +2148,7 @@ final class GameModel: ObservableObject {
         if myShipsReady { sendHandshake("READY", to: md5) }
         status = friendSetupStatus
         link.contacts { [weak self] list in self?.contacts = list }
+        sendProtoVersion(to: md5, force: true)
         sendMyNameIfNeeded(force: true)
         beginFriendGameIfBothReady()
         save()
@@ -1903,9 +2227,129 @@ final class GameModel: ObservableObject {
         startGame()
     }
 
+    func receivePacket(_ pkt: GameModel.Packet, senderID: String, sender: String) {
+        guard !senderID.isEmpty, senderID != link.identity.lowercased(),
+              senderID != GameModel.builtInOpponentMD5 else { return }
+        guard let mine = GameModel.gameID(myID: link.identity, opponentID: senderID), mine == pkt.game else {
+            DebugLog.log("PKT ignored from \(senderID.prefix(8)): not this pair")
+            return
+        }
+        let isCurrent = opponentMD5?.lowercased() == senderID
+        guard isCurrent || awaitingFriendConnection || opponentMD5 == nil || opponentMD5?.lowercased() == GameModel.builtInOpponentMD5 else {
+            DebugLog.log("PKT ignored from \(senderID.prefix(8)): not the current opponent")
+            return
+        }
+        if (friendProtoVersions[senderID] ?? 0) < GameModel.protocolVersion {
+            friendProtoVersions[senderID] = GameModel.protocolVersion
+            sendProtoVersion(to: senderID, force: true)
+        }
+        if packetInPeerID != senderID {
+            packetInPeerID = senderID
+            packetInEpoch = pkt.epoch
+            packetInNextSeq = 1
+            packetInBuffer = [:]
+        } else if pkt.epoch < packetInEpoch {
+            DebugLog.log("PKT stale ignored from \(senderID.prefix(8)) epoch=\(pkt.epoch) < \(packetInEpoch)")
+            return
+        } else if pkt.epoch > packetInEpoch {
+            DebugLog.log("PKT new epoch from \(senderID.prefix(8)) \(packetInEpoch) -> \(pkt.epoch)")
+            packetInEpoch = pkt.epoch
+            packetInNextSeq = 1
+            packetInBuffer = [:]
+        }
+        if pkt.seq < packetInNextSeq {
+            DebugLog.log("PKT duplicate ignored from \(senderID.prefix(8)) epoch=\(pkt.epoch) seq=\(pkt.seq) < next=\(packetInNextSeq)")
+            return
+        }
+        if pkt.seq == packetInNextSeq {
+            packetInNextSeq += 1
+            DebugLog.log("PKT deliver from=\(senderID.prefix(8)) epoch=\(pkt.epoch) seq=\(pkt.seq)")
+            applyUnwrappedMessage(senderID: senderID, sender: sender, text: pkt.payload)
+            while let buffered = packetInBuffer.removeValue(forKey: packetInNextSeq) {
+                let s = packetInNextSeq
+                packetInNextSeq += 1
+                DebugLog.log("PKT drain buffered from=\(senderID.prefix(8)) epoch=\(pkt.epoch) seq=\(s)")
+                applyUnwrappedMessage(senderID: senderID, sender: sender, text: buffered)
+            }
+            save()
+            if let maxBuf = packetInBuffer.keys.max(), maxBuf >= packetInNextSeq {
+                requestMissingPackets(from: senderID, epoch: packetInEpoch, upTo: maxBuf - 1, force: true)
+            }
+        } else {
+            packetInBuffer[pkt.seq] = pkt.payload
+            DebugLog.log("PKT buffered out-of-order from=\(senderID.prefix(8)) epoch=\(pkt.epoch) seq=\(pkt.seq) expected=\(packetInNextSeq)")
+            save()
+            requestMissingPackets(from: senderID, epoch: packetInEpoch, upTo: pkt.seq - 1)
+        }
+    }
+
+    func receivePacketRequest(_ req: GameModel.PacketRequest, senderID: String) {
+        guard !senderID.isEmpty, senderID != link.identity.lowercased(),
+              senderID != GameModel.builtInOpponentMD5 else { return }
+        guard let mine = GameModel.gameID(myID: link.identity, opponentID: senderID), mine == req.game else { return }
+        if (friendProtoVersions[senderID] ?? 0) < GameModel.protocolVersion {
+            friendProtoVersions[senderID] = GameModel.protocolVersion
+            save()
+        }
+        guard packetOutPeerID == senderID, packetOutEpoch == req.epoch else {
+            DebugLog.log("PKT REQ epoch mismatch from=\(senderID.prefix(8)) req=\(req.epoch) mine=\(packetOutEpoch)")
+            sendPacketSync(to: senderID, force: true)
+            return
+        }
+        for seq in req.seqs.prefix(20) {
+            guard let payload = packetSent[seq] else {
+                DebugLog.log("PKT REQ missing from history to=\(senderID.prefix(8)) epoch=\(req.epoch) seq=\(seq)")
+                continue
+            }
+            DebugLog.log("PKT resend to=\(senderID.prefix(8)) epoch=\(req.epoch) seq=\(seq)")
+            let wire = GameModel.outgoingPacket(gameID: req.game, epoch: packetOutEpoch, seq: seq, payload: payload)
+            sendGameText(to: senderID, text: wire) { _, _ in }
+        }
+    }
+
+    func receivePacketSync(_ sync: GameModel.PacketSync, senderID: String) {
+        guard !senderID.isEmpty, senderID != link.identity.lowercased(),
+              senderID != GameModel.builtInOpponentMD5 else { return }
+        guard let mine = GameModel.gameID(myID: link.identity, opponentID: senderID), mine == sync.game else { return }
+        let isCurrent = opponentMD5?.lowercased() == senderID
+        guard isCurrent || awaitingFriendConnection else { return }
+        if (friendProtoVersions[senderID] ?? 0) < GameModel.protocolVersion {
+            friendProtoVersions[senderID] = GameModel.protocolVersion
+            save()
+        }
+        guard sync.lastSeq > 0 else { return }
+        if packetInPeerID != senderID || sync.epoch > packetInEpoch {
+            packetInPeerID = senderID
+            packetInEpoch = sync.epoch
+            packetInNextSeq = 1
+            packetInBuffer = [:]
+            save()
+        }
+        if sync.epoch == packetInEpoch && sync.lastSeq >= packetInNextSeq {
+            requestMissingPackets(from: senderID, epoch: packetInEpoch, upTo: sync.lastSeq)
+        }
+    }
+
     func applyMessage(senderID: String, sender: String, text: String) {
-        noteHeardFromFriend(senderID.lowercased())
+        let from = senderID.lowercased()
+        noteHeardFromFriend(from)
         DebugLog.log("IN from=\(senderID.prefix(8)) text=\(text) solo=\(soloPlay) | \(debugState())")
+        if let pkt = GameModel.parsePacket(text) {
+            receivePacket(pkt, senderID: from, sender: sender)
+            return
+        }
+        if let req = GameModel.parsePacketRequest(text) {
+            receivePacketRequest(req, senderID: from)
+            return
+        }
+        if let sync = GameModel.parsePacketSync(text) {
+            receivePacketSync(sync, senderID: from)
+            return
+        }
+        applyUnwrappedMessage(senderID: senderID, sender: sender, text: text)
+    }
+
+    func applyUnwrappedMessage(senderID: String, sender: String, text: String) {
         // A friend's NAME is only about who they are, so keep it even while playing the computer.
         if let named = GameModel.parseNameMessage(text) {
             receiveFriendName(named.name, game: named.game, senderID: senderID.lowercased())
@@ -2039,9 +2483,13 @@ final class GameModel: ObservableObject {
             let replyTo = !senderID.isEmpty ? senderID.lowercased() : (opponentMD5?.lowercased() ?? "")
             if let gid = gameID, !replyTo.isEmpty {
                 let replyText = GameModel.outgoingResult(gameID: gid, hit: hit, cell: name)
-                sendGameText(to: replyTo, text: replyText) { [weak self] ok, detail in
-                    guard let self, !ok else { return }
-                    self.status = "\(sender) fired at \(name): \(hit ? "hit" : "miss") (reply failed: \(detail)). Your turn."
+                if repeatedShot {
+                    sendGameText(to: replyTo, text: replyText) { _, _ in }
+                } else {
+                    sendReliableGameText(to: replyTo, text: replyText) { [weak self] ok, detail in
+                        guard let self, !ok else { return }
+                        self.status = "\(sender) fired at \(name): \(hit ? "hit" : "miss") (reply failed: \(detail)). Your turn."
+                    }
                 }
                 // Their view can only draw a sunk ship if it knows where that ship is.
                 sendMySunkShips(to: replyTo)
@@ -2184,10 +2632,13 @@ final class GameModel: ObservableObject {
         setTurn(mine: false)
         status = "Firing queued shot at \(queued)…"
         save()
-        sendGameText(to: opp, text: payload) { [weak self] ok, detail in
+        let willRetryViaPackets = peerSupportsPackets(opp)
+        sendReliableGameText(to: opp, text: payload) { [weak self] ok, detail in
             guard let self else { return }
             if ok {
                 self.status = "Fired queued shot at \(queued). Waiting for result — their turn."
+            } else if willRetryViaPackets {
+                self.status = "Queued shot at \(queued) waiting to resend when reconnected (\(detail))."
             } else {
                 if self.pendingShotCell == queued {
                     self.pendingShotCell = nil
